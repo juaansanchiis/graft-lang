@@ -1,0 +1,10 @@
+/target/
+/build/
+*.exe
+*.obj
+*.dll
+*.pdb
+
+# Algoritmos privados locales (excluidos del repositorio)
+examples/tsp_solver.grf
+bench/bench_tsp.cpp

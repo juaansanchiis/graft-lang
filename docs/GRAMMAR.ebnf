@@ -1,0 +1,175 @@
+(* ========================================================================== *)
+(* Graft — Especificación Formal de Sintaxis (EBNF ISO/IEC 14977 simplificado)*)
+(* Versión: 0.1 (Fase 1)                                                      *)
+(* Dominio: Algoritmos sobre grafos y combinatorios con separación            *)
+(*          algo / schedule.                                                  *)
+(* ========================================================================== *)
+
+(* -------------------------------------------------------------------------- *)
+(* 1. Estructura de Programa                                                  *)
+(* -------------------------------------------------------------------------- *)
+
+program        = { top_item } , EOF ;
+
+top_item       = fn_decl
+               | algo_decl
+               | schedule_decl ;
+
+fn_decl        = "fn" , IDENT , "(" , [ param_list ] , ")" , "->" , type_expr , block ;
+
+algo_decl      = "algo" , IDENT , "(" , [ param_list ] , ")" , "->" , type_expr , block ;
+
+param_list     = param , { "," , param } , [ "," ] ;
+param          = IDENT , ":" , type_expr ;
+
+(* -------------------------------------------------------------------------- *)
+(* 2. Tipos                                                                   *)
+(* -------------------------------------------------------------------------- *)
+
+type_expr      = scalar_type
+               | graph_type
+               | prop_type
+               | vset_type
+               | buf_type ;
+
+scalar_type    = "i32" | "i64" | "u32" | "u64" | "f32" | "f64" | "bool" | "Vertex" ;
+
+graph_type     = ( "Graph" | "DiGraph" ) , [ "<" , scalar_type , ">" ] ;
+
+prop_type      = "prop" , "<" , scalar_type , ">" , "(" , IDENT , ")" ;
+
+vset_type      = "vset" , "(" , IDENT , ")" ;
+
+buf_type       = "buf" , "<" , scalar_type , ">" ;
+
+(* -------------------------------------------------------------------------- *)
+(* 3. Bloques y Sentencias                                                    *)
+(* -------------------------------------------------------------------------- *)
+
+block          = "{" , { stmt } , "}" ;
+
+stmt           = var_decl
+               | prop_decl
+               | vset_decl
+               | buf_decl
+               | if_stmt
+               | while_stmt
+               | for_stmt
+               | labeled_domain_op
+               | domain_op
+               | break_stmt
+               | return_stmt
+               | assign_or_expr_stmt ;
+
+var_decl       = "var" , IDENT , ":" , scalar_type , "=" , expr , ";" ;
+
+prop_decl      = "prop" , "<" , scalar_type , ">" , IDENT , "(" , IDENT , ")" , "=" , expr , ";" ;
+
+vset_decl      = "vset" , IDENT , "(" , IDENT , ")" , "=" , vset_init , ";" ;
+vset_init      = "{" , [ expr , { "," , expr } , [ "," ] ] , "}"
+               | "all" ;
+
+buf_decl       = "buf" , "<" , scalar_type , ">" , IDENT , "(" , expr , ")" , ";" ;
+
+if_stmt        = "if" , expr , block , [ "else" , ( if_stmt | block ) ] ;
+
+while_stmt     = "while" , expr , block ;
+
+for_stmt       = "for" , IDENT , "in" , for_source , block ;
+for_source     = expr , [ ".." , expr ] ;
+
+break_stmt     = "break" , ";" ;
+
+return_stmt    = "return" , [ expr ] , ";" ;
+
+assign_or_expr_stmt
+               = expr , [ assign_op , expr ] , ";" ;
+
+assign_op      = "=" | "+=" | "min=" | "max=" | "|=" | "&=" ;
+
+(* -------------------------------------------------------------------------- *)
+(* 4. Operadores de Dominio                                                   *)
+(* -------------------------------------------------------------------------- *)
+
+labeled_domain_op
+               = "@" , IDENT , ":" , domain_op ;
+
+domain_op      = vertex_map_op
+               | edge_map_op ;
+
+vertex_map_op  = "vertex_map" , "(" , IDENT , [ "," , "on" , ":" , IDENT ] , ")"
+               , "(" , IDENT , ")" , block ;
+
+edge_map_op    = "edge_map" , "(" , IDENT
+                              , [ "," , "src" , ":" , IDENT ]
+                              , [ "," , "dst" , ":" , IDENT ] , ")"
+               , [ "cond" , "(" , IDENT , ")" , "{" , expr , "}" ]
+               , ( "update" | "reduce" ) , "(" , IDENT , "," , IDENT , [ "," , IDENT ] , ")"
+               , block ;
+
+(* -------------------------------------------------------------------------- *)
+(* 5. Expresiones (de menor a mayor precedencia)                              *)
+(* -------------------------------------------------------------------------- *)
+
+expr           = or_expr ;
+or_expr        = and_expr , { "||" , and_expr } ;
+and_expr       = eq_expr , { "&&" , eq_expr } ;
+eq_expr        = rel_expr , { ( "==" | "!=" ) , rel_expr } ;
+rel_expr       = add_expr , { ( "<" | "<=" | ">" | ">=" ) , add_expr } ;
+add_expr       = mul_expr , { ( "+" | "-" ) , mul_expr } ;
+mul_expr       = unary_expr , { ( "*" | "/" | "%" ) , unary_expr } ;
+unary_expr     = ( "!" | "-" ) , unary_expr
+               | postfix_expr ;
+
+postfix_expr   = primary_expr , { "[" , expr , "]" | "(" , [ arg_list ] , ")" } ;
+arg_list       = expr , { "," , expr } , [ "," ] ;
+
+primary_expr   = INT_LIT
+               | FLOAT_LIT
+               | "true"
+               | "false"
+               | cast_expr
+               | IDENT
+               | "(" , expr , ")" ;
+
+cast_expr      = scalar_type , "(" , expr , ")" ;
+
+(* -------------------------------------------------------------------------- *)
+(* 6. Bloque de Schedule                                                      *)
+(* -------------------------------------------------------------------------- *)
+
+schedule_decl  = "schedule" , IDENT , "for" , IDENT , "{" , { sched_dir } , "}" ;
+
+sched_dir      = "layout" , IDENT , "=" , sched_value , ";"
+               | "frontier_rep" , IDENT , "=" , sched_value , ";"
+               | "on" , "@" , IDENT , "{" , { sched_option } , "}"
+               | "fuse" , "(" , "@" , IDENT , "," , "@" , IDENT , ")" , ";" ;
+
+sched_option   = IDENT , "=" , sched_value , ";" ;
+
+sched_value    = IDENT , [ "(" , [ sched_arg_list ] , ")" ]
+               | INT_LIT
+               | FLOAT_LIT
+               | "true"
+               | "false" ;
+
+sched_arg_list = sched_arg , { "," , sched_arg } , [ "," ] ;
+sched_arg      = IDENT , "=" , sched_value ;
+
+(* -------------------------------------------------------------------------- *)
+(* 7. Léxico                                                                  *)
+(* -------------------------------------------------------------------------- *)
+
+IDENT          = ( LETTER | "_" ) , { LETTER | DIGIT | "_" } ;
+INT_LIT        = DIGIT , { DIGIT | "_" } ;
+FLOAT_LIT      = DIGIT , { DIGIT | "_" } , "." , DIGIT , { DIGIT | "_" }
+                 , [ ( "e" | "E" ) , [ "+" | "-" ] , DIGIT , { DIGIT } ] ;
+LETTER         = "a".."z" | "A".."Z" ;
+DIGIT          = "0".."9" ;
+
+(* Espacios en blanco: ' ', '\t', '\r', '\n' (ignorados)                      *)
+(* Comentarios de línea: "//" hasta '\n' o EOF (ignorados)                    *)
+(* Comentarios de bloque: "/*" ... "*/" (ignorados, sin anidamiento)          *)
+(* Operadores especiales: "min=" y "max=" se lexan como tokens compuestos     *)
+(*   solo cuando '=' sigue inmediatamente a "min"/"max" sin espacios ni '=='. *)
+(*   Así "min(a, b)" y "max(a, b)" permanecen invocables como funciones.      *)

@@ -1,0 +1,38 @@
+// Graft "Hello World": BFS sobre un grafo no dirigido
+algo BFS(G: Graph, src: Vertex) -> prop<i32>(G) {
+    prop<i32> dist(G) = -1;
+    vset frontier(G) = { src };
+    vset next(G) = {};
+
+    dist[src] = 0;
+    var level: i32 = 0;
+
+    while !empty(frontier) {
+        @expand:
+        edge_map(G, src: frontier, dst: next)
+            cond(v) { dist[v] == -1 }
+            update(u, v) {
+                dist[v] = level + 1;
+                emit(v);
+            }
+
+        swap(frontier, next);
+        clear(next);
+        level = level + 1;
+    }
+
+    return dist;
+}
+
+schedule HybridBFS for BFS {
+    layout G = auto;
+    frontier_rep frontier = adaptive(dense_ratio = 0.05);
+    frontier_rep next     = adaptive(dense_ratio = 0.05);
+
+    on @expand {
+        direction = hybrid(push_to_pull = 15, pull_to_push = 24);
+        dedup     = bitmap;
+        parallel  = omp_dynamic(chunk = 256, min_grain = 2048);
+        order     = unordered;
+    }
+}

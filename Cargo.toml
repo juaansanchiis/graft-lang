@@ -1,0 +1,8 @@
+[package]
+name = "graftc"
+version = "0.1.0"
+edition = "2021"
+description = "Graft — Domain-Specific Compiler for High-Performance Graph and Combinatorial Algorithms"
+
+[dependencies]
+# Cero dependencias externas: compilador autocontenido en Rust std.

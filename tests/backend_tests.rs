@@ -1,0 +1,191 @@
+use graftc::ast::TopItem;
+use graftc::codegen_cpp::compile_program_cpp;
+use graftc::ir::analyze_algo;
+use graftc::parser::parse_source;
+use graftc::schedule_check::check_and_resolve_schedule;
+
+#[test]
+fn backend_compiles_bfs_hybrid_openmp_avx2_and_bitmatrix() {
+    let src = include_str!("../examples/bfs_hello.grf");
+    let prog = parse_source(src).unwrap();
+    let cpp = compile_program_cpp(&prog, Some("HybridBFS")).expect("HybridBFS debe compilar");
+    assert!(cpp.contains("#include \"graft_rt.hpp\""));
+    assert!(cpp.contains("BFS_arena_bytes"));
+    assert!(cpp.contains("BFS_into"));
+    assert!(cpp.contains("_hybrid_in_pull"));
+    assert!(cpp.contains("DenseBitMatrix"));
+    assert!(cpp.contains("bitrow_intersects_avx2"));
+    assert!(cpp.contains("_mm256_cmpeq_epi32"));
+    assert!(cpp.contains("graft::cas_i32"));
+    assert!(cpp.contains("graft::popcnt64"));
+    assert!(cpp.contains("#pragma omp parallel"));
+}
+
+#[test]
+fn backend_compiles_pagerank_fused_and_eliminates_next_array() {
+    let src = include_str!("../examples/pagerank.grf");
+    let prog = parse_source(src).unwrap();
+    let cpp = compile_program_cpp(&prog, Some("FusedPullPR")).expect("FusedPullPR debe compilar");
+    assert!(cpp.contains("PageRank_arena_bytes"));
+    assert!(cpp.contains("PageRank_into"));
+    assert!(cpp.contains("@FUSED: @spmv + @apply_diff"));
+    assert!(cpp.contains("prop 'next' eliminada de DRAM por fusión"));
+    assert!(!cpp.contains("_arena.alloc<float>(G.num_vertices);\n    const float _init_next"));
+    assert!(cpp.contains("_mm256_mul_ps"));
+    assert!(cpp.contains("_mm256_cmp_ps"));
+    assert!(cpp.contains("graft::hsum256_ps"));
+    assert!(cpp.contains("reduction(+:diff)"));
+    assert!(cpp.contains("G.in_row_ptr"));
+    assert!(cpp.contains("GRAFT_PREFETCH_R"));
+}
+
+#[test]
+fn backend_compiles_pagerank_cache_tiled_and_avx2_fma() {
+    let src = include_str!("../examples/pagerank.grf");
+    let prog = parse_source(src).unwrap();
+    let cpp = compile_program_cpp(&prog, Some("CacheTiledPR")).expect("CacheTiledPR debe compilar");
+    assert!(cpp.contains("L2 Cache Blocking: tile = src_range(block_kb = 256)"));
+    assert!(cpp.contains("G.seg_csc"));
+    assert!(cpp.contains("_mm256_fmadd_ps"));
+    assert!(cpp.contains("_mm256_andnot_ps"));
+}
+
+#[test]
+fn backend_compiles_general_algo_mat_argmin_relax_min_avx2() {
+    let src = r#"
+        algo DensePrimKernel(xs: arr<f64>, ys: arr<f64>, n: i32) -> f64 {
+            mat<i32> W(n, n);
+            @dist_outer:
+            for i in 0..n {
+                var xi: f64 = xs[i];
+                var yi: f64 = ys[i];
+                W[i, i] = 0;
+                simd_for j in (i + 1)..n {
+                    var dx: f64 = xi - xs[j];
+                    var dy: f64 = yi - ys[j];
+                    var d: i32 = i32(sqrt(dx * dx + dy * dy) + 0.5);
+                    W[i, j] = d;
+                    W[j, i] = d;
+                }
+            }
+            arr<f64> pi(n) = 0.0;
+            arr<f64> key(n) = 1.0e100;
+            arr<i32> par(n) = -1;
+            arr<u8> in_tree(n) = 0;
+            key[0] = 0.0;
+            var total: f64 = 0.0;
+            for step in 0..n {
+                var u: i32 = -1;
+                var bk: f64 = 1.0e100;
+                argmin (j in 0..n where in_tree[j] == 0) -> (u, bk) {
+                    key[j]
+                }
+                in_tree[u] = 1;
+                total += bk;
+                var piu: f64 = pi[u];
+                relax_min (v in 0..n where in_tree[v] == 0)
+                    key[v] min= f64(W[u, v]) + piu + pi[v],
+                    par[v] = u;
+            }
+            return total;
+        }
+        schedule SingleCore for DensePrimKernel {
+            on @dist_outer { parallel = serial; }
+        }
+    "#;
+    let prog = parse_source(src).expect("DensePrimKernel debe parsear sin errores");
+    let cpp = compile_program_cpp(&prog, Some("SingleCore"))
+        .expect("SingleCore debe compilar");
+    assert!(cpp.contains("DensePrimKernel_into"));
+    assert!(cpp.contains("graft::argmin_masked_f64"));
+    assert!(cpp.contains("graft::relax_min_mat_pi_f64_avx2"));
+    assert!(cpp.contains("_mm256_fmadd_pd"));
+    assert!(cpp.contains("_mm256_sqrt_pd"));
+}
+
+#[test]
+fn safety_checker_rejects_pull_on_digraph_with_csr_layout() {
+    let src = r#"
+        algo BadPR(G: DiGraph) -> prop<f32>(G) {
+            prop<f32> a(G) = 1.0;
+            prop<f32> b(G) = 0.0;
+            @spmv:
+            edge_map(G) reduce(u, v) {
+                b[v] += a[u];
+            }
+            return b;
+        }
+        schedule IllegalPull for BadPR {
+            layout G = csr;
+            on @spmv {
+                direction = pull;
+            }
+        }
+    "#;
+    let prog = parse_source(src).unwrap();
+    let err = compile_program_cpp(&prog, Some("IllegalPull")).unwrap_err();
+    assert!(
+        err.to_string().contains("sin aristas entrantes"),
+        "error esperado sobre CSR sin entrantes, obtenido: {}",
+        err
+    );
+}
+
+#[test]
+fn safety_checker_rejects_unroll_fp_without_assoc_fp() {
+    let src = r#"
+        algo PR(G: DiGraph) -> prop<f32>(G) {
+            prop<f32> a(G) = 1.0;
+            prop<f32> b(G) = 0.0;
+            @spmv:
+            edge_map(G) reduce(u, v) {
+                b[v] += a[u];
+            }
+            return b;
+        }
+        schedule MissingAssoc for PR {
+            layout G = csc;
+            on @spmv {
+                direction = pull;
+                unroll = 4;
+            }
+        }
+    "#;
+    let prog = parse_source(src).unwrap();
+    let err = compile_program_cpp(&prog, Some("MissingAssoc")).unwrap_err();
+    assert!(
+        err.to_string().contains("assoc_fp = true"),
+        "error esperado sobre assoc_fp, obtenido: {}",
+        err
+    );
+}
+
+#[test]
+fn safety_checker_rejects_fuse_with_src_range_tiling() {
+    let src = r#"
+        algo PR(G: DiGraph) -> prop<f32>(G) {
+            prop<f32> a(G) = 1.0;
+            prop<f32> b(G) = 0.0;
+            @spmv:
+            edge_map(G) reduce(u, v) { b[v] += a[u]; }
+            @upd:
+            vertex_map(G) (v) { a[v] = b[v]; }
+            return a;
+        }
+        schedule BadFuse for PR {
+            layout G = csc;
+            on @spmv { direction = pull; tile = src_range(block_kb = 256); }
+            fuse(@spmv, @upd);
+        }
+    "#;
+    let prog = parse_source(src).unwrap();
+    let TopItem::Algo(algo) = &prog.items[0] else { unreachable!() };
+    let TopItem::Schedule(sched) = &prog.items[1] else { unreachable!() };
+    let analysis = analyze_algo(algo).unwrap();
+    let err = check_and_resolve_schedule(&analysis, sched).unwrap_err();
+    assert!(
+        err.message.contains("incompatible con tile=src_range"),
+        "mensaje inesperado: {}",
+        err.message
+    );
+}

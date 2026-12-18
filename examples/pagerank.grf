@@ -1,0 +1,82 @@
+// PageRank en Graft con dos schedules alternativos sobre el mismo algoritmo
+algo PageRank(G: DiGraph, damping: f32, max_iters: i32, eps: f32) -> prop<f32>(G) {
+    var n: f32 = f32(num_vertices(G));
+    prop<f32> rank(G)    = 1.0 / n;
+    prop<f32> next(G)    = 0.0;
+    prop<f32> contrib(G) = 0.0;
+    prop<f32> inv_deg(G) = 0.0;
+
+    @init_deg:
+    vertex_map(G) (v) {
+        var d: u32 = out_degree(G, v);
+        if d > 0 {
+            inv_deg[v] = 1.0 / f32(d);
+        }
+    }
+
+    var base: f32 = (1.0 - damping) / n;
+    var iter: i32 = 0;
+    var diff: f32 = eps + 1.0;
+
+    while iter < max_iters && diff > eps {
+        var dangling: f32 = 0.0;
+
+        @prep_contrib:
+        vertex_map(G) (v) {
+            contrib[v] = rank[v] * inv_deg[v];
+            if inv_deg[v] == 0.0 {
+                dangling += rank[v];
+            }
+            next[v] = 0.0;
+        }
+
+        @spmv:
+        edge_map(G)
+            reduce(u, v) {
+                next[v] += contrib[u];
+            }
+
+        var dangle_term: f32 = base + damping * (dangling / n);
+        diff = 0.0;
+
+        @apply_diff:
+        vertex_map(G) (v) {
+            var new_r: f32 = dangle_term + damping * next[v];
+            diff += abs(new_r - rank[v]);
+            rank[v] = new_r;
+        }
+
+        iter = iter + 1;
+    }
+
+    return rank;
+}
+
+schedule FusedPullPR for PageRank {
+    layout G = csc;
+    on @init_deg     { parallel = omp_static(min_grain = 8192); vectorize = avx2; }
+    on @prep_contrib { parallel = omp_static(min_grain = 8192); vectorize = avx2; assoc_fp = true; }
+    on @spmv {
+        direction = pull;
+        parallel  = omp_dynamic(chunk = 1024, min_grain = 32768);
+        prefetch  = source(dist = 16);
+        unroll    = 4;
+        assoc_fp  = true;
+    }
+    on @apply_diff   { parallel = omp_static(min_grain = 8192); vectorize = avx2; assoc_fp = true; }
+    fuse(@spmv, @apply_diff);
+}
+
+schedule CacheTiledPR for PageRank {
+    layout G = csc;
+    on @init_deg     { parallel = omp_static(min_grain = 8192); vectorize = avx2; }
+    on @prep_contrib { parallel = omp_static(min_grain = 8192); vectorize = avx2; assoc_fp = true; }
+    on @spmv {
+        direction = pull;
+        tile      = src_range(block_kb = 256);
+        parallel  = omp_dynamic(chunk = 1024, min_grain = 32768);
+        unroll    = 4;
+        assoc_fp  = true;
+    }
+    on @apply_diff   { parallel = omp_static(min_grain = 8192); vectorize = avx2; assoc_fp = true; }
+}
