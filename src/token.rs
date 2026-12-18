@@ -4,6 +4,7 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     // Palabras clave reservadas
+    Struct,
     Fn,
     Algo,
     Schedule,
@@ -16,6 +17,8 @@ pub enum TokenKind {
     Buf,
     Arr,
     Mat,
+    Heap,
+    MaxHeap,
     Mut,
     If,
     Else,
@@ -60,6 +63,7 @@ pub enum TokenKind {
     Semi,      // ;
     At,        // @
     Arrow,     // ->
+    Dot,       // .
     DotDot,    // ..
 
     // Asignación y reducciones
@@ -107,6 +111,7 @@ impl fmt::Display for TokenKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use TokenKind::*;
         match self {
+            Struct => write!(f, "'struct'"),
             Fn => write!(f, "'fn'"),
             Algo => write!(f, "'algo'"),
             Schedule => write!(f, "'schedule'"),
@@ -119,6 +124,8 @@ impl fmt::Display for TokenKind {
             Buf => write!(f, "'buf'"),
             Arr => write!(f, "'arr'"),
             Mat => write!(f, "'mat'"),
+            Heap => write!(f, "'heap'"),
+            MaxHeap => write!(f, "'max_heap'"),
             Mut => write!(f, "'mut'"),
             If => write!(f, "'if'"),
             Else => write!(f, "'else'"),
@@ -157,6 +164,7 @@ impl fmt::Display for TokenKind {
             Semi => write!(f, "';'"),
             At => write!(f, "'@'"),
             Arrow => write!(f, "'->'"),
+            Dot => write!(f, "'.'"),
             DotDot => write!(f, "'..'"),
             Eq => write!(f, "'='"),
             PlusEq => write!(f, "'+='"),

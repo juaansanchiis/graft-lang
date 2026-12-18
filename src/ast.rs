@@ -7,9 +7,24 @@ pub struct Program {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TopItem {
+    Struct(StructDecl),
     Fn(FnDecl),
     Algo(AlgoDecl),
     Schedule(ScheduleDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructField {
+    pub name: String,
+    pub ty: ValueType,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructDecl {
+    pub name: String,
+    pub fields: Vec<StructField>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,14 +83,31 @@ impl ScalarType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueType {
+    Scalar(ScalarType),
+    Struct(String),
+}
+
+impl ValueType {
+    pub fn as_scalar(&self) -> Option<ScalarType> {
+        match self {
+            ValueType::Scalar(s) => Some(*s),
+            ValueType::Struct(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeExpr {
     Scalar(ScalarType),
+    Struct(String),
     Graph { directed: bool, weight: Option<ScalarType> },
     Prop { elem: ScalarType, graph: String },
     VSet { graph: String },
-    Buf { elem: ScalarType },
-    Arr { elem: ScalarType },
+    Buf { elem: ValueType },
+    Arr { elem: ValueType },
     Mat { elem: ScalarType },
+    Heap { key: ScalarType, val: ValueType, is_max: bool },
     Void,
 }
 
@@ -95,7 +127,7 @@ pub struct Stmt {
 pub enum StmtKind {
     VarDecl {
         name: String,
-        ty: ScalarType,
+        ty: ValueType,
         init: Expr,
     },
     PropDecl {
@@ -111,12 +143,12 @@ pub enum StmtKind {
     },
     BufDecl {
         name: String,
-        elem: ScalarType,
+        elem: ValueType,
         capacity: Expr,
     },
     ArrDecl {
         name: String,
-        elem: ScalarType,
+        elem: ValueType,
         len: Expr,
         init: Option<Expr>,
     },
@@ -126,6 +158,13 @@ pub enum StmtKind {
         rows: Expr,
         cols: Expr,
         init: Option<Expr>,
+    },
+    HeapDecl {
+        name: String,
+        key_ty: ScalarType,
+        val_ty: ValueType,
+        is_max: bool,
+        capacity: Expr,
     },
     Assign {
         target: Expr,
@@ -277,6 +316,14 @@ pub enum ExprKind {
         base: Box<Expr>,
         row: Box<Expr>,
         col: Box<Expr>,
+    },
+    Field {
+        base: Box<Expr>,
+        field: String,
+    },
+    StructLit {
+        name: String,
+        fields: Vec<(String, Expr)>,
     },
     Call {
         callee: String,

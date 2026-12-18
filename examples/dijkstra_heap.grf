@@ -1,0 +1,56 @@
+// dijkstra_heap.grf — Ejemplo v0.5 usando `struct` POD y `heap<K, V>` en Arena
+// Construye un grafo disperso determinista de n nodos (aristas i->i+1 peso 2, i->i+3 peso 5)
+// y calcula la distancia mínima de 0 a n-1 con Dijkstra O((V+E) log V) usando FixedHeap.
+
+struct EdgeItem {
+    to: i32,
+    w: i32,
+}
+
+algo DijkstraHeap(n: i32) -> i32 {
+    if n <= 1 {
+        return 0;
+    }
+
+    arr<i32> dist(n) = 1000000000;
+    arr<u8> settled(n) = 0;
+    heap<i32, i32> pq(n * 4);
+
+    dist[0] = 0;
+    push(pq, 0, 0);
+
+    while !empty(pq) {
+        var du: i32 = top_key(pq);
+        var u: i32 = top_val(pq);
+        pop(pq);
+
+        if settled[u] == 1 {
+            continue;
+        }
+        settled[u] = 1;
+        if u == n - 1 {
+            break;
+        }
+
+        // Arista 1: u -> u + 1 (peso 2)
+        if u + 1 < n {
+            var e1: EdgeItem = EdgeItem { to: u + 1, w: 2 };
+            var nd1: i32 = du + e1.w;
+            if nd1 < dist[e1.to] {
+                dist[e1.to] = nd1;
+                push(pq, nd1, e1.to);
+            }
+        }
+        // Arista 2: u -> u + 3 (peso 5)
+        if u + 3 < n {
+            var e2: EdgeItem = EdgeItem { w: 5, to: u + 3 };
+            var nd2: i32 = du + e2.w;
+            if nd2 < dist[e2.to] {
+                dist[e2.to] = nd2;
+                push(pq, nd2, e2.to);
+            }
+        }
+    }
+
+    return dist[n - 1];
+}

@@ -1,21 +1,22 @@
 # Graft (`graftc`) — Algorithmic & Graph DSL
 
-> **🚧 Estado: En desarrollo activo (`v0.4-wip`)**
-> El compilador ya compila, verifica y ejecuta algoritmos reales (grafos y kernels algorítmicos generales) generando código C++17 + OpenMP + AVX2 competitivo, pero varias optimizaciones y extensiones del lenguaje siguen en proceso. Consulta [TODO.md](TODO.md) y [docs/HONESTIDAD_Y_LIMITES.md](docs/HONESTIDAD_Y_LIMITES.md).
+> **🚧 Estado: En desarrollo activo (`v0.5-wip`)**
+> El compilador ya compila, verifica (typechecker + Safety Checker) y ejecuta algoritmos reales con un solo comando (`graftc run` / `graftc build`), generando código C++17 + OpenMP + AVX2 competitivo. Consulta [TODO.md](TODO.md) y [docs/HONESTIDAD_Y_LIMITES.md](docs/HONESTIDAD_Y_LIMITES.md).
 
 **Graft** es un lenguaje específico de dominio (DSL) diseñado exclusivamente para **algoritmos intensivos en cómputo** (grafos y problemas algorítmicos/combinatorios), separando la especificación matemática del algoritmo (`algo`) de su estrategia de ejecución física (`schedule`).
 
 - **No es propósito general:** sin GC, sin excepciones ocultas, sin allocaciones invisibles en bucles, sin sistema de paquetes ni I/O.
-- **Compilación AOT:** `Graft (.grf)` → `Graft-IR + Safety Checker` → `C++17 + OpenMP + intrínsecos AVX2` → binario nativo x86-64.
+- **Compilación AOT:** `Graft (.grf)` → `Typechecker + Graft-IR + Safety Checker` → `C++17 + OpenMP + intrínsecos AVX2` → binario nativo x86-64.
 - **Compilador autocontenido en Rust 2021** con **cero dependencias externas** (`std` puro).
 
 ---
 
-## Qué soporta actualmente (`v0.4-wip`)
+## Qué soporta actualmente (`v0.5-wip`)
 
-- **Grafos:** `vertex_map`, `edge_map` (`cond`, `update`, `reduce`), cambio dinámico *push↔pull* (Beamer), `VSet` dual (*lista compacta ↔ bitset*), auto-selección `CSR/CSC` vs `BitMatrix + AVX2` por densidad, fusión de etapas (`fuse(@spmv, @apply_diff)` eliminando arrays intermedios de DRAM) y *cache blocking* L2 (`SegmentedCSC`).
-- **Algorítmica general:** `arr<T>`, `mat<T>` con indexación `M[i, j]`, `Arena` alineada a 64B, funciones `fn` con parámetros `mut`, `simd_for`, `argmin` y `relax_min` vectorizados a AVX2.
-- **Safety Checker:** rechaza *schedules* ilegales en tiempo de compilación (p. ej. `pull` en `DiGraph` con layout `csr`, reordenación flotante sin `assoc_fp = true`, o `fuse` incompatible con `tile = src_range`).
+- **Grafos:** `Graph`/`DiGraph` (y ponderados `Graph<T>`/`DiGraph<T>`), `vertex_map`, `edge_map` (`cond`, `update`, `reduce(u, v, w)` con `min=` atómico), `intersect_count(G, u, v)` AVX2, cambio dinámico *push↔pull* (Beamer), `VSet` dual (*lista compacta ↔ bitset*), auto-selección `CSR/CSC` vs `BitMatrix + AVX2` por densidad, fusión de etapas (`fuse(@spmv, @apply_diff)`) y *cache blocking* L2 (`SegmentedCSC`).
+- **Algorítmica general y combinatoria:** `struct` plano (POD sin métodos/herencia), `heap<K, V>` / `max_heap<K, V>` de capacidad fija en `Arena` (SoA), `arr<T>`, `mat<T>` con indexación `M[i, j]`, `Arena` de bloques encadenados alineados a 64B (con crecimiento automático y diagnóstico explícito de OOM/overflow), funciones `fn` con parámetros `mut`, `simd_for`, `argmin` y `relax_min` vectorizados a AVX2.
+- **Typechecker y Safety Checker:** valida tipos de expresiones, campos de `struct`, operaciones de `heap`, aridad, control de flujo y *schedules* legales en tiempo de compilación antes de emitir C++.
+- **CLI directo (`run` / `build`):** compila y ejecuta archivos `.grf` con un solo comando sin escribir `main.cpp` a mano.
 
 ---
 
@@ -24,13 +25,18 @@
 Requisitos: `cargo`/`rustc` (edición 2021) y compilador C++17 con OpenMP y AVX2 (`g++`/`clang++` en Linux, o MSVC `cl.exe` en Windows).
 
 ```bash
-# 1. Ejecutar suite de tests del compilador (18 tests)
+# 1. Ejecutar suite de tests del compilador (23 tests)
 cargo test
 
 # 2. Compilar graftc en release
 cargo build --release
 
-# 3. Verificar y emitir C++17 + OpenMP + AVX2 desde un archivo .grf
+# 3. Ejecutar directamente un archivo .grf (auto-genera wrapper C++ y compila)
+./target/release/graftc run examples/dijkstra_heap.grf --time -- 10000
+./target/release/graftc run examples/fibonacci.grf -- 10
+
+# 4. Compilar a binario standalone o emitir cabecera C++17 + OpenMP + AVX2
+./target/release/graftc build examples/knapsack_demo.grf -o knapsack
 ./target/release/graftc check examples/pagerank.grf
 ./target/release/graftc emit-cpp examples/pagerank.grf --schedule FusedPullPR -o build/pagerank.hpp
 ```

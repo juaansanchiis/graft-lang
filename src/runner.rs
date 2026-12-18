@@ -137,9 +137,17 @@ pub fn validate_runnable_signature(algo: &AlgoDecl) -> Result<(), String> {
     }
 }
 
+fn format_value_type(ty: &crate::ast::ValueType) -> String {
+    match ty {
+        crate::ast::ValueType::Scalar(s) => s.as_str().to_string(),
+        crate::ast::ValueType::Struct(n) => n.clone(),
+    }
+}
+
 fn format_type(ty: &TypeExpr) -> String {
     match ty {
         TypeExpr::Scalar(s) => s.as_str().to_string(),
+        TypeExpr::Struct(n) => n.clone(),
         TypeExpr::Graph { directed, weight } => {
             let base = if *directed { "DiGraph" } else { "Graph" };
             match weight {
@@ -149,9 +157,13 @@ fn format_type(ty: &TypeExpr) -> String {
         }
         TypeExpr::Prop { elem, graph } => format!("prop<{}>({})", elem.as_str(), graph),
         TypeExpr::VSet { graph } => format!("vset({})", graph),
-        TypeExpr::Buf { elem } => format!("buf<{}>", elem.as_str()),
-        TypeExpr::Arr { elem } => format!("arr<{}>", elem.as_str()),
+        TypeExpr::Buf { elem } => format!("buf<{}>", format_value_type(elem)),
+        TypeExpr::Arr { elem } => format!("arr<{}>", format_value_type(elem)),
         TypeExpr::Mat { elem } => format!("mat<{}>", elem.as_str()),
+        TypeExpr::Heap { key, val, is_max } => {
+            let kw = if *is_max { "max_heap" } else { "heap" };
+            format!("{}<{}, {}>", kw, key.as_str(), format_value_type(val))
+        }
         TypeExpr::Void => "void".to_string(),
     }
 }

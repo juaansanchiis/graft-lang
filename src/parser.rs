@@ -131,13 +131,14 @@ impl Parser {
         let mut items = Vec::new();
         while !self.check(&TokenKind::Eof) {
             let item = match self.peek_kind() {
+                TokenKind::Struct => TopItem::Struct(self.parse_struct_decl()?),
                 TokenKind::Fn => TopItem::Fn(self.parse_fn_decl()?),
                 TokenKind::Algo => TopItem::Algo(self.parse_algo_decl()?),
                 TokenKind::Schedule => TopItem::Schedule(self.parse_schedule_decl()?),
                 other => {
                     return Err(ParseError {
                         message: format!(
-                            "se esperaba 'fn', 'algo' o 'schedule' a nivel superior, pero se encontró {}",
+                            "se esperaba 'struct', 'fn', 'algo' o 'schedule' a nivel superior, pero se encontró {}",
                             other
                         ),
                         span: self.peek().span,
@@ -147,6 +148,33 @@ impl Parser {
             items.push(item);
         }
         Ok(Program { items })
+    }
+
+    fn parse_struct_decl(&mut self) -> Result<StructDecl, ParseError> {
+        let start = self.expect(&TokenKind::Struct)?.span;
+        let (name, _) = self.expect_ident("nombre de struct")?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut fields = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            let (fname, fstart) = self.expect_ident("nombre de campo de struct")?;
+            self.expect(&TokenKind::Colon)?;
+            let ty = self.parse_value_type()?;
+            let fend = self.tokens[self.pos.saturating_sub(1)].span;
+            fields.push(StructField {
+                name: fname,
+                ty,
+                span: fstart.merge(fend),
+            });
+            if !self.eat(&TokenKind::Comma) && !self.eat(&TokenKind::Semi) {
+                break;
+            }
+        }
+        let end = self.expect(&TokenKind::RBrace)?.span;
+        Ok(StructDecl {
+            name,
+            fields,
+            span: start.merge(end),
+        })
     }
 
     fn parse_fn_decl(&mut self) -> Result<FnDecl, ParseError> {
@@ -262,6 +290,26 @@ impl Parser {
         }
     }
 
+    fn parse_value_type(&mut self) -> Result<ValueType, ParseError> {
+        if let Some(st) = self.try_peek_scalar_type() {
+            self.advance();
+            return Ok(ValueType::Scalar(st));
+        }
+        let tok = self.peek().clone();
+        if let TokenKind::Ident(name) = tok.kind {
+            self.advance();
+            Ok(ValueType::Struct(name))
+        } else {
+            Err(ParseError {
+                message: format!(
+                    "se esperaba un tipo escalar o nombre de struct, pero se encontró {}",
+                    tok.kind
+                ),
+                span: tok.span,
+            })
+        }
+    }
+
     fn parse_type_expr(&mut self) -> Result<TypeExpr, ParseError> {
         if let Some(st) = self.try_peek_scalar_type() {
             self.advance();
@@ -300,14 +348,14 @@ impl Parser {
             TokenKind::Buf => {
                 self.advance();
                 self.expect(&TokenKind::Lt)?;
-                let elem = self.parse_scalar_type()?;
+                let elem = self.parse_value_type()?;
                 self.expect(&TokenKind::Gt)?;
                 Ok(TypeExpr::Buf { elem })
             }
             TokenKind::Arr => {
                 self.advance();
                 self.expect(&TokenKind::Lt)?;
-                let elem = self.parse_scalar_type()?;
+                let elem = self.parse_value_type()?;
                 self.expect(&TokenKind::Gt)?;
                 Ok(TypeExpr::Arr { elem })
             }
@@ -317,6 +365,23 @@ impl Parser {
                 let elem = self.parse_scalar_type()?;
                 self.expect(&TokenKind::Gt)?;
                 Ok(TypeExpr::Mat { elem })
+            }
+            TokenKind::Heap | TokenKind::MaxHeap => {
+                let is_max = matches!(self.advance().kind, TokenKind::MaxHeap);
+                self.expect(&TokenKind::Lt)?;
+                let key = self.parse_scalar_type()?;
+                let val = if self.eat(&TokenKind::Comma) {
+                    self.parse_value_type()?
+                } else {
+                    ValueType::Scalar(key)
+                };
+                self.expect(&TokenKind::Gt)?;
+                Ok(TypeExpr::Heap { key, val, is_max })
+            }
+            TokenKind::Ident(name) => {
+                let name = name.clone();
+                self.advance();
+                Ok(TypeExpr::Struct(name))
             }
             other => Err(ParseError {
                 message: format!("se esperaba un tipo, pero se encontró {}", other),
@@ -350,6 +415,7 @@ impl Parser {
             TokenKind::Buf => self.parse_buf_decl(),
             TokenKind::Arr => self.parse_arr_decl(),
             TokenKind::Mat => self.parse_mat_decl(),
+            TokenKind::Heap | TokenKind::MaxHeap => self.parse_heap_decl(),
             TokenKind::If => self.parse_if_stmt(),
             TokenKind::While => self.parse_while_stmt(),
             TokenKind::For => self.parse_for_stmt(None, false),
@@ -382,7 +448,7 @@ impl Parser {
     fn parse_arr_decl(&mut self) -> Result<Stmt, ParseError> {
         let start = self.expect(&TokenKind::Arr)?.span;
         self.expect(&TokenKind::Lt)?;
-        let elem = self.parse_scalar_type()?;
+        let elem = self.parse_value_type()?;
         self.expect(&TokenKind::Gt)?;
         let (name, _) = self.expect_ident("nombre de array")?;
         self.expect(&TokenKind::LParen)?;
@@ -400,6 +466,35 @@ impl Parser {
                 elem,
                 len,
                 init,
+            },
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_heap_decl(&mut self) -> Result<Stmt, ParseError> {
+        let tok = self.advance();
+        let is_max = matches!(tok.kind, TokenKind::MaxHeap);
+        let start = tok.span;
+        self.expect(&TokenKind::Lt)?;
+        let key_ty = self.parse_scalar_type()?;
+        let val_ty = if self.eat(&TokenKind::Comma) {
+            self.parse_value_type()?
+        } else {
+            ValueType::Scalar(key_ty)
+        };
+        self.expect(&TokenKind::Gt)?;
+        let (name, _) = self.expect_ident("nombre de heap")?;
+        self.expect(&TokenKind::LParen)?;
+        let capacity = self.parse_expr()?;
+        self.expect(&TokenKind::RParen)?;
+        let end = self.expect(&TokenKind::Semi)?.span;
+        Ok(Stmt {
+            kind: StmtKind::HeapDecl {
+                name,
+                key_ty,
+                val_ty,
+                is_max,
+                capacity,
             },
             span: start.merge(end),
         })
@@ -561,7 +656,7 @@ impl Parser {
         let start = self.expect(&TokenKind::Var)?.span;
         let (name, _) = self.expect_ident("nombre de variable")?;
         self.expect(&TokenKind::Colon)?;
-        let ty = self.parse_scalar_type()?;
+        let ty = self.parse_value_type()?;
         self.expect(&TokenKind::Eq)?;
         let init = self.parse_expr()?;
         let end = self.expect(&TokenKind::Semi)?.span;
@@ -631,7 +726,7 @@ impl Parser {
     fn parse_buf_decl(&mut self) -> Result<Stmt, ParseError> {
         let start = self.expect(&TokenKind::Buf)?.span;
         self.expect(&TokenKind::Lt)?;
-        let elem = self.parse_scalar_type()?;
+        let elem = self.parse_value_type()?;
         self.expect(&TokenKind::Gt)?;
         let (name, _) = self.expect_ident("nombre de buffer")?;
         self.expect(&TokenKind::LParen)?;
@@ -928,9 +1023,12 @@ impl Parser {
             let value = self.parse_expr()?;
             let end = self.expect(&TokenKind::Semi)?.span;
             let span = lhs.span.merge(end);
-            // Validamos lvalue simple: Ident, Index o Index2D
+            // Validamos lvalue simple: Ident, Index, Index2D o Field
             match &lhs.kind {
-                ExprKind::Ident(_) | ExprKind::Index { .. } | ExprKind::Index2D { .. } => Ok(Stmt {
+                ExprKind::Ident(_)
+                | ExprKind::Index { .. }
+                | ExprKind::Index2D { .. }
+                | ExprKind::Field { .. } => Ok(Stmt {
                     kind: StmtKind::Assign {
                         target: lhs,
                         op,
@@ -939,7 +1037,7 @@ impl Parser {
                     span,
                 }),
                 _ => Err(ParseError {
-                    message: "el lado izquierdo de una asignación/reducción debe ser una variable o acceso indexado `a[i]`".to_string(),
+                    message: "el lado izquierdo de una asignación/reducción debe ser una variable, campo `s.f` o acceso indexado `a[i]`".to_string(),
                     span: lhs.span,
                 }),
             }
@@ -1178,6 +1276,16 @@ impl Parser {
                     kind: ExprKind::Call { callee, args },
                     span,
                 };
+            } else if self.eat(&TokenKind::Dot) {
+                let (field, fspan) = self.expect_ident("nombre de campo")?;
+                let span = expr.span.merge(fspan);
+                expr = Expr {
+                    kind: ExprKind::Field {
+                        base: Box::new(expr),
+                        field,
+                    },
+                    span,
+                };
             } else {
                 break;
             }
@@ -1235,10 +1343,34 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.advance();
-                Ok(Expr {
-                    kind: ExprKind::Ident(name),
-                    span: tok.span,
-                })
+                // Literal de struct: `StructName { field: expr, ... }`
+                // Lookahead no ambiguo con bloques (`if flag { ... }`): exige `{ ident :`.
+                if self.check(&TokenKind::LBrace)
+                    && matches!(self.peek_at_kind(1), TokenKind::Ident(_))
+                    && self.peek_at_kind(2) == &TokenKind::Colon
+                {
+                    self.advance(); // '{'
+                    let mut fields = Vec::new();
+                    while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+                        let (fname, _) = self.expect_ident("nombre de campo en literal struct")?;
+                        self.expect(&TokenKind::Colon)?;
+                        let fval = self.parse_expr()?;
+                        fields.push((fname, fval));
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    let end = self.expect(&TokenKind::RBrace)?.span;
+                    Ok(Expr {
+                        kind: ExprKind::StructLit { name, fields },
+                        span: tok.span.merge(end),
+                    })
+                } else {
+                    Ok(Expr {
+                        kind: ExprKind::Ident(name),
+                        span: tok.span,
+                    })
+                }
             }
             TokenKind::LParen => {
                 self.advance();

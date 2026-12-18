@@ -147,7 +147,11 @@ fn emit_stmt(
     match &stmt.kind {
         StmtKind::VarDecl { name, ty, init } => {
             indent(out, level);
-            writeln!(out, "{} {} = {};", cpp_scalar(*ty), name, emit_expr(init)?).unwrap();
+            let cty = match ty {
+                ValueType::Scalar(s) => cpp_scalar(*s),
+                ValueType::Struct(n) => n.as_str(),
+            };
+            writeln!(out, "{} {} = {};", cty, name, emit_expr(init)?).unwrap();
         }
         StmtKind::PropDecl {
             name,
@@ -194,10 +198,14 @@ fn emit_stmt(
             capacity,
         } => {
             indent(out, level);
+            let cty = match elem {
+                ValueType::Scalar(s) => cpp_scalar(*s),
+                ValueType::Struct(n) => n.as_str(),
+            };
             writeln!(
                 out,
                 "std::vector<{}> {}; {}.reserve({});",
-                cpp_scalar(*elem),
+                cty,
                 name,
                 name,
                 emit_expr(capacity)?
@@ -418,9 +426,10 @@ fn emit_stmt(
         }
         StmtKind::ArrDecl { .. }
         | StmtKind::MatDecl { .. }
+        | StmtKind::HeapDecl { .. }
         | StmtKind::ArgMin { .. }
         | StmtKind::RelaxMin { .. } => {
-            return Err(CodegenError("usa el backend principal `codegen_cpp` para primitivas v0.4".into()));
+            return Err(CodegenError("usa el backend principal `codegen_cpp` para primitivas v0.4/v0.5".into()));
         }
         StmtKind::Return(opt) => {
             indent(out, level);
@@ -474,6 +483,14 @@ fn emit_expr(expr: &Expr) -> Result<String, CodegenError> {
         }
         ExprKind::Index { base, index } => Ok(format!("{}[{}]", emit_expr(base)?, emit_expr(index)?)),
         ExprKind::Index2D { base, row, col } => Ok(format!("{}({}, {})", emit_expr(base)?, emit_expr(row)?, emit_expr(col)?)),
+        ExprKind::Field { base, field } => Ok(format!("{}.{}", emit_expr(base)?, field)),
+        ExprKind::StructLit { name, fields } => {
+            let mut vals = Vec::with_capacity(fields.len());
+            for (_, v) in fields {
+                vals.push(emit_expr(v)?);
+            }
+            Ok(format!("{}{{{}}}", name, vals.join(", ")))
+        }
         ExprKind::Cast { ty, expr } => Ok(format!("static_cast<{}>({})", cpp_scalar(*ty), emit_expr(expr)?)),
         ExprKind::Call { callee, args } => match callee.as_str() {
             "empty" if args.len() == 1 => Ok(format!("{}.empty()", emit_expr(&args[0])?)),

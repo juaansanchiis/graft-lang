@@ -125,7 +125,12 @@ pub fn analyze_algo(algo: &AlgoDecl) -> Result<AlgoAnalysis, SemanticError> {
             TypeExpr::VSet { graph } => {
                 vsets.insert(p.name.clone(), graph.clone());
             }
-            TypeExpr::Buf { .. } | TypeExpr::Arr { .. } | TypeExpr::Mat { .. } | TypeExpr::Void => {}
+            TypeExpr::Buf { .. }
+            | TypeExpr::Arr { .. }
+            | TypeExpr::Mat { .. }
+            | TypeExpr::Struct(_)
+            | TypeExpr::Heap { .. }
+            | TypeExpr::Void => {}
         }
     }
 
@@ -172,7 +177,9 @@ fn collect_block(
     for stmt in &block.stmts {
         match &stmt.kind {
             StmtKind::VarDecl { name, ty, .. } => {
-                scalars.insert(name.clone(), *ty);
+                if let ValueType::Scalar(s) = ty {
+                    scalars.insert(name.clone(), *s);
+                }
             }
             StmtKind::PropDecl {
                 name, elem, graph, ..

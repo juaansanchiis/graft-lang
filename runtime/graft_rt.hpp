@@ -16,6 +16,10 @@
 #include <limits>
 #include <utility>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -55,10 +59,16 @@ GRAFT_FORCEINLINE void* aligned_alloc_bytes(size_t bytes, size_t align = CACHE_L
     }
     size_t sz = align_up(bytes == 0 ? align : bytes, align);
 #if defined(_MSC_VER)
-    return _aligned_malloc(sz, align);
+    void* ptr = _aligned_malloc(sz, align);
 #else
-    return std::aligned_alloc(align, sz);
+    void* ptr = std::aligned_alloc(align, sz);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (ptr && sz >= (2ull * 1024ull * 1024ull)) {
+        ::madvise(ptr, sz, MADV_HUGEPAGE);
+    }
 #endif
+#endif
+    return ptr;
 }
 
 GRAFT_FORCEINLINE void aligned_free_bytes(void* ptr) {
@@ -68,6 +78,47 @@ GRAFT_FORCEINLINE void aligned_free_bytes(void* ptr) {
 #else
     std::free(ptr);
 #endif
+}
+
+// Detección del tamaño de caché L3 del host (bytes) para guiar SegmentedCSC.
+// En Linux lee sysfs (no probado en Linux desde este host Windows);
+// en Windows/x86-64 usa CPUID leaf 4; fallback 16 MiB.
+inline size_t detect_l3_cache_bytes() {
+#if defined(__linux__)
+    if (FILE* f = std::fopen("/sys/devices/system/cpu/cpu0/cache/index3/size", "r")) {
+        unsigned long long val = 0;
+        char unit = 0;
+        if (std::fscanf(f, "%llu%c", &val, &unit) >= 1 && val > 0) {
+            std::fclose(f);
+            if (unit == 'K' || unit == 'k') return static_cast<size_t>(val) * 1024ull;
+            if (unit == 'M' || unit == 'm') return static_cast<size_t>(val) * 1024ull * 1024ull;
+            return static_cast<size_t>(val);
+        }
+        std::fclose(f);
+    }
+#endif
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    for (int sub = 0; sub < 16; ++sub) {
+        int regs[4] = {0, 0, 0, 0};
+        __cpuidex(regs, 4, sub);
+        int cache_type = regs[0] & 0x1F;
+        if (cache_type == 0) break;
+        int level = (regs[0] >> 5) & 0x7;
+        if (level == 3) {
+            size_t line_size = static_cast<size_t>((regs[1] & 0xFFF) + 1);
+            size_t partitions = static_cast<size_t>(((regs[1] >> 12) & 0x3FF) + 1);
+            size_t ways = static_cast<size_t>(((regs[1] >> 22) & 0x3FF) + 1);
+            size_t sets = static_cast<size_t>(regs[2]) + 1;
+            return ways * partitions * line_size * sets;
+        }
+    }
+#endif
+    return 16ull * 1024ull * 1024ull;
+}
+
+GRAFT_FORCEINLINE bool should_use_segmented_csc(uint32_t num_vertices) {
+    size_t l3 = detect_l3_cache_bytes();
+    return static_cast<size_t>(num_vertices) * sizeof(float) > (l3 * 3u) / 4u;
 }
 
 // ----------------------------------------------------------------------------
@@ -120,6 +171,91 @@ GRAFT_FORCEINLINE void atomic_add_f32(float* ptr, float val) {
     } while (!__sync_bool_compare_and_swap(
         reinterpret_cast<uint32_t*>(ptr), old_bits, new_bits));
 #endif
+}
+
+GRAFT_FORCEINLINE bool atomic_min(int32_t* ptr, int32_t val) {
+    int32_t cur = *ptr;
+    while (val < cur) {
+        if (cas_i32(ptr, cur, val)) return true;
+        cur = *ptr;
+    }
+    return false;
+}
+
+GRAFT_FORCEINLINE bool atomic_min(uint32_t* ptr, uint32_t val) {
+    uint32_t cur = *ptr;
+    while (val < cur) {
+#if defined(_MSC_VER)
+        long prev = _InterlockedCompareExchange(
+            reinterpret_cast<volatile long*>(ptr),
+            static_cast<long>(val),
+            static_cast<long>(cur));
+        if (static_cast<uint32_t>(prev) == cur) return true;
+        cur = static_cast<uint32_t>(prev);
+#else
+        if (__sync_bool_compare_and_swap(ptr, cur, val)) return true;
+        cur = *ptr;
+#endif
+    }
+    return false;
+}
+
+GRAFT_FORCEINLINE bool atomic_min(int64_t* ptr, int64_t val) {
+    int64_t cur = *ptr;
+    while (val < cur) {
+#if defined(_MSC_VER)
+        long long prev = _InterlockedCompareExchange64(
+            reinterpret_cast<volatile long long*>(ptr),
+            static_cast<long long>(val),
+            static_cast<long long>(cur));
+        if (static_cast<int64_t>(prev) == cur) return true;
+        cur = static_cast<int64_t>(prev);
+#else
+        if (__sync_bool_compare_and_swap(ptr, cur, val)) return true;
+        cur = *ptr;
+#endif
+    }
+    return false;
+}
+
+GRAFT_FORCEINLINE bool atomic_min(float* ptr, float val) {
+    uint32_t old_bits, new_bits;
+    std::memcpy(&new_bits, &val, sizeof(float));
+    while (true) {
+        std::memcpy(&old_bits, ptr, sizeof(float));
+        float cur;
+        std::memcpy(&cur, &old_bits, sizeof(float));
+        if (!(val < cur)) return false;
+#if defined(_MSC_VER)
+        if (_InterlockedCompareExchange(
+            reinterpret_cast<volatile long*>(ptr),
+            static_cast<long>(new_bits),
+            static_cast<long>(old_bits)) == static_cast<long>(old_bits)) return true;
+#else
+        if (__sync_bool_compare_and_swap(
+            reinterpret_cast<uint32_t*>(ptr), old_bits, new_bits)) return true;
+#endif
+    }
+}
+
+GRAFT_FORCEINLINE bool atomic_min(double* ptr, double val) {
+    uint64_t old_bits, new_bits;
+    std::memcpy(&new_bits, &val, sizeof(double));
+    while (true) {
+        std::memcpy(&old_bits, ptr, sizeof(double));
+        double cur;
+        std::memcpy(&cur, &old_bits, sizeof(double));
+        if (!(val < cur)) return false;
+#if defined(_MSC_VER)
+        if (_InterlockedCompareExchange64(
+            reinterpret_cast<volatile long long*>(ptr),
+            static_cast<long long>(new_bits),
+            static_cast<long long>(old_bits)) == static_cast<long long>(old_bits)) return true;
+#else
+        if (__sync_bool_compare_and_swap(
+            reinterpret_cast<uint64_t*>(ptr), old_bits, new_bits)) return true;
+#endif
+    }
 }
 
 GRAFT_FORCEINLINE uint32_t popcnt64(uint64_t x) {
@@ -494,6 +630,10 @@ struct Graph {
     const uint32_t* GRAFT_RESTRICT in_row_ptr = nullptr;
     const uint32_t* GRAFT_RESTRICT in_col_idx = nullptr;
 
+    // Pesos opcionales para grafos ponderados (`Graph<T>` / `DiGraph<T>`)
+    const void* GRAFT_RESTRICT out_weights = nullptr;
+    const void* GRAFT_RESTRICT in_weights = nullptr;
+
     // BitMatrix entrante (construida automáticamente si densidad >= umbral y |V| <= 16384)
     // Cada fila tiene `bit_row_words` uint64_t (múltiplo de 4 = 256 bits para AVX2 alineado).
     const uint64_t* GRAFT_RESTRICT in_bitmatrix = nullptr;
@@ -501,6 +641,16 @@ struct Graph {
 
     // CSC segmentado opcional para L2 cache blocking (`tile = src_range`)
     const SegmentedCSC* seg_csc = nullptr;
+
+    template <typename W>
+    GRAFT_FORCEINLINE W out_weight(uint32_t edge_idx) const {
+        return static_cast<const W*>(out_weights)[edge_idx];
+    }
+
+    template <typename W>
+    GRAFT_FORCEINLINE W in_weight(uint32_t edge_idx) const {
+        return static_cast<const W*>(in_weights)[edge_idx];
+    }
 
     GRAFT_FORCEINLINE uint32_t out_degree(uint32_t v) const {
         return out_row_ptr[v + 1] - out_row_ptr[v];
@@ -655,7 +805,203 @@ struct OwnedGraph {
             og.layout_kind = LayoutKind::DenseBitMatrix;
         }
     }
+
+    // Ordena listas de adyacencia (requisito para intersect_count AVX2 sobre CSR)
+    void sort_adjacency() {
+        for (uint32_t v = 0; v < num_vertices; ++v) {
+            std::sort(out_col_idx + out_row_ptr[v], out_col_idx + out_row_ptr[v + 1]);
+        }
+        if (directed && in_col_idx) {
+            for (uint32_t v = 0; v < num_vertices; ++v) {
+                std::sort(in_col_idx + in_row_ptr[v], in_col_idx + in_row_ptr[v + 1]);
+            }
+        }
+    }
 };
+
+// ----------------------------------------------------------------------------
+// Grafos ponderados CSR/CSC (`Graph<T>` / `DiGraph<T>`) e intersección AVX2
+// ----------------------------------------------------------------------------
+
+template <typename W>
+struct WeightedEdge {
+    uint32_t u;
+    uint32_t v;
+    W w;
+};
+
+template <typename W>
+struct OwnedWeightedGraph {
+    uint32_t num_vertices = 0;
+    uint32_t num_edges = 0;
+    bool directed = false;
+    double density = 0.0;
+
+    uint32_t* out_row_ptr = nullptr;
+    uint32_t* out_col_idx = nullptr;
+    W* out_weights = nullptr;
+
+    uint32_t* in_row_ptr = nullptr;
+    uint32_t* in_col_idx = nullptr;
+    W* in_weights = nullptr;
+
+    OwnedWeightedGraph() = default;
+    ~OwnedWeightedGraph() {
+        aligned_free_bytes(out_row_ptr);
+        aligned_free_bytes(out_col_idx);
+        aligned_free_bytes(out_weights);
+        if (directed) {
+            aligned_free_bytes(in_row_ptr);
+            aligned_free_bytes(in_col_idx);
+            aligned_free_bytes(in_weights);
+        }
+    }
+    OwnedWeightedGraph(const OwnedWeightedGraph&) = delete;
+    OwnedWeightedGraph& operator=(const OwnedWeightedGraph&) = delete;
+
+    Graph view() const {
+        Graph g;
+        g.num_vertices = num_vertices;
+        g.num_edges = num_edges;
+        g.directed = directed;
+        g.density = density;
+        g.layout_kind = LayoutKind::SparseCSR_CSC;
+        g.out_row_ptr = out_row_ptr;
+        g.out_col_idx = out_col_idx;
+        g.out_weights = out_weights;
+        g.in_row_ptr = directed ? in_row_ptr : out_row_ptr;
+        g.in_col_idx = directed ? in_col_idx : out_col_idx;
+        g.in_weights = directed ? in_weights : out_weights;
+        return g;
+    }
+
+    static void build(
+        OwnedWeightedGraph<W>& og,
+        uint32_t n,
+        const WeightedEdge<W>* edges,
+        size_t m,
+        bool is_directed
+    ) {
+        og.num_vertices = n;
+        og.directed = is_directed;
+        const size_t total_dir_edges = is_directed ? m : m * 2;
+        og.num_edges = static_cast<uint32_t>(total_dir_edges);
+        og.density = (n > 1)
+            ? static_cast<double>(total_dir_edges) / (static_cast<double>(n) * static_cast<double>(n))
+            : 0.0;
+
+        og.out_row_ptr = static_cast<uint32_t*>(aligned_alloc_bytes((n + 1) * sizeof(uint32_t)));
+        og.out_col_idx = static_cast<uint32_t*>(aligned_alloc_bytes(std::max<size_t>(1, total_dir_edges) * sizeof(uint32_t)));
+        og.out_weights = static_cast<W*>(aligned_alloc_bytes(std::max<size_t>(1, total_dir_edges) * sizeof(W)));
+        std::memset(og.out_row_ptr, 0, (n + 1) * sizeof(uint32_t));
+
+        for (size_t i = 0; i < m; ++i) {
+            og.out_row_ptr[edges[i].u + 1]++;
+            if (!is_directed) og.out_row_ptr[edges[i].v + 1]++;
+        }
+        for (uint32_t v = 0; v < n; ++v) og.out_row_ptr[v + 1] += og.out_row_ptr[v];
+
+        uint32_t* cursor = static_cast<uint32_t*>(aligned_alloc_bytes((n + 1) * sizeof(uint32_t)));
+        std::memcpy(cursor, og.out_row_ptr, (n + 1) * sizeof(uint32_t));
+        for (size_t i = 0; i < m; ++i) {
+            uint32_t u = edges[i].u;
+            uint32_t v = edges[i].v;
+            W w = edges[i].w;
+            uint32_t pos = cursor[u]++;
+            og.out_col_idx[pos] = v;
+            og.out_weights[pos] = w;
+            if (!is_directed) {
+                uint32_t pos2 = cursor[v]++;
+                og.out_col_idx[pos2] = u;
+                og.out_weights[pos2] = w;
+            }
+        }
+
+        if (is_directed) {
+            og.in_row_ptr = static_cast<uint32_t*>(aligned_alloc_bytes((n + 1) * sizeof(uint32_t)));
+            og.in_col_idx = static_cast<uint32_t*>(aligned_alloc_bytes(std::max<size_t>(1, m) * sizeof(uint32_t)));
+            og.in_weights = static_cast<W*>(aligned_alloc_bytes(std::max<size_t>(1, m) * sizeof(W)));
+            std::memset(og.in_row_ptr, 0, (n + 1) * sizeof(uint32_t));
+            for (size_t i = 0; i < m; ++i) og.in_row_ptr[edges[i].v + 1]++;
+            for (uint32_t v = 0; v < n; ++v) og.in_row_ptr[v + 1] += og.in_row_ptr[v];
+            std::memcpy(cursor, og.in_row_ptr, (n + 1) * sizeof(uint32_t));
+            for (size_t i = 0; i < m; ++i) {
+                uint32_t pos = cursor[edges[i].v]++;
+                og.in_col_idx[pos] = edges[i].u;
+                og.in_weights[pos] = edges[i].w;
+            }
+        }
+        aligned_free_bytes(cursor);
+    }
+};
+
+// Intersección vectorizada AVX2 de listas ordenadas de vecinos (Triangle Counting / Cliques)
+GRAFT_FORCEINLINE uint32_t intersect_sorted_u32_avx2(
+    const uint32_t* GRAFT_RESTRICT a,
+    uint32_t len_a,
+    const uint32_t* GRAFT_RESTRICT b,
+    uint32_t len_b
+) {
+    if (len_a == 0 || len_b == 0) return 0;
+    if (len_a > len_b) {
+        std::swap(a, b);
+        std::swap(len_a, len_b);
+    }
+    uint32_t count = 0;
+    uint32_t i = 0, j = 0;
+
+#if defined(__AVX2__)
+    // Para cada elemento de la lista más corta, comparamos bloques de 8 en la lista más larga
+    while (i < len_a && j + 7 < len_b) {
+        uint32_t va = a[i];
+        if (b[j + 7] < va) {
+            j += 8;
+            continue;
+        }
+        if (va < b[j]) {
+            ++i;
+            continue;
+        }
+        __m256i v_key = _mm256_set1_epi32(static_cast<int32_t>(va));
+        __m256i v_blk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + j));
+        int mask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v_key, v_blk)));
+        if (mask != 0) ++count;
+        ++i;
+    }
+#endif
+
+    while (i < len_a && j < len_b) {
+        uint32_t va = a[i];
+        uint32_t vb = b[j];
+        if (va == vb) {
+            ++count;
+            ++i;
+            ++j;
+        } else if (va < vb) {
+            ++i;
+        } else {
+            ++j;
+        }
+    }
+    return count;
+}
+
+GRAFT_FORCEINLINE uint32_t intersect_count(const Graph& g, uint32_t u, uint32_t v) {
+    if (g.has_bitmatrix()) {
+        const uint64_t* GRAFT_RESTRICT ra = g.in_bitmatrix + static_cast<size_t>(u) * g.bit_row_words;
+        const uint64_t* GRAFT_RESTRICT rb = g.in_bitmatrix + static_cast<size_t>(v) * g.bit_row_words;
+        uint32_t count = 0;
+        for (uint32_t w = 0; w < g.bit_row_words; ++w) {
+            count += popcnt64(ra[w] & rb[w]);
+        }
+        return count;
+    }
+    const uint32_t sa = g.out_row_ptr[u];
+    const uint32_t ea = g.out_row_ptr[u + 1];
+    const uint32_t sb = g.out_row_ptr[v];
+    const uint32_t eb = g.out_row_ptr[v + 1];
+    return intersect_sorted_u32_avx2(g.out_col_idx + sa, ea - sa, g.out_col_idx + sb, eb - sb);
+}
 
 // ----------------------------------------------------------------------------
 // Bitset (rellenado a múltiplo de 4 palabras = 256 bits para AVX2) y VSet dual
@@ -792,6 +1138,83 @@ GRAFT_FORCEINLINE Mat<T> alloc_mat(Arena& arena, uint32_t rows, uint32_t cols) {
     m.cols = cols;
     m.data = arena.alloc<T>(total == 0 ? 1u : total);
     return m;
+}
+
+// ----------------------------------------------------------------------------
+// FixedHeap<K, V, IsMax> en Arena (v0.5): cola de prioridad binaria SoA
+// Cero mallocs/std::vector; claves contiguas en keys[] para mejor localidad L1.
+// ----------------------------------------------------------------------------
+
+template <typename K, typename V, bool IsMax = false>
+struct FixedHeap {
+    K* GRAFT_RESTRICT keys = nullptr;
+    V* GRAFT_RESTRICT vals = nullptr;
+    uint32_t cap = 0;
+    uint32_t sz = 0;
+
+    GRAFT_FORCEINLINE static bool better(K a, K b) {
+        if constexpr (IsMax) {
+            return a > b;
+        } else {
+            return a < b;
+        }
+    }
+
+    GRAFT_FORCEINLINE bool empty() const { return sz == 0; }
+    GRAFT_FORCEINLINE uint32_t size() const { return sz; }
+    GRAFT_FORCEINLINE void clear() { sz = 0; }
+
+    GRAFT_FORCEINLINE K top_key() const { return keys[0]; }
+    GRAFT_FORCEINLINE V top_val() const { return vals[0]; }
+
+    GRAFT_FORCEINLINE void push(K key, V val) {
+        if (GRAFT_UNLIKELY(sz >= cap)) {
+            std::fprintf(stderr, "graft: overflow de capacidad en FixedHeap (cap=%u)\n", cap);
+            std::exit(137);
+        }
+        uint32_t i = sz++;
+        while (i > 0) {
+            uint32_t p = (i - 1u) >> 1;
+            if (!better(key, keys[p])) break;
+            keys[i] = keys[p];
+            vals[i] = vals[p];
+            i = p;
+        }
+        keys[i] = key;
+        vals[i] = val;
+    }
+
+    GRAFT_FORCEINLINE void pop() {
+        if (GRAFT_UNLIKELY(sz == 0)) return;
+        --sz;
+        if (sz == 0) return;
+        K last_k = keys[sz];
+        V last_v = vals[sz];
+        uint32_t i = 0;
+        while (true) {
+            uint32_t l = (i << 1) + 1u;
+            if (l >= sz) break;
+            uint32_t r = l + 1u;
+            uint32_t best = (r < sz && better(keys[r], keys[l])) ? r : l;
+            if (!better(keys[best], last_k)) break;
+            keys[i] = keys[best];
+            vals[i] = vals[best];
+            i = best;
+        }
+        keys[i] = last_k;
+        vals[i] = last_v;
+    }
+};
+
+template <typename K, typename V, bool IsMax = false>
+GRAFT_FORCEINLINE FixedHeap<K, V, IsMax> alloc_heap(Arena& arena, uint32_t capacity) {
+    FixedHeap<K, V, IsMax> h;
+    h.cap = capacity;
+    h.sz = 0;
+    uint32_t alloc_cap = capacity == 0 ? 1u : capacity;
+    h.keys = arena.alloc<K>(alloc_cap);
+    h.vals = arena.alloc<V>(alloc_cap);
+    return h;
 }
 
 // AVX2 4-wide f64 argmin (branchless cuando key[visitado] == +INF o máscara 0/1)

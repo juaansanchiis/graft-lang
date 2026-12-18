@@ -233,3 +233,137 @@ fn runner_generates_wrapper_with_namespace_and_time() {
     assert!(main_cpp.contains("std::chrono::steady_clock::now()"));
     assert!(main_cpp.contains("parse_bool"));
 }
+
+#[test]
+fn backend_compiles_pod_struct_and_arena_heap() {
+    let src = r#"
+        struct State {
+            node: i32,
+            cost: f64,
+        }
+
+        fn make_state(n: i32, c: f64) -> State {
+            return State { cost: c, node: n };
+        }
+
+        algo HeapStructDemo(n: i32) -> f64 {
+            arr<State> items(n);
+            heap<f64, State> pq(n * 2);
+            max_heap<i32, i32> maxpq(n);
+
+            for i in 0..n {
+                var st: State = make_state(i, f64(n - i));
+                items[i] = st;
+                push(pq, st.cost, st);
+                push(maxpq, i, i * 10);
+            }
+            var best: State = top_val(pq);
+            var best_k: f64 = top_key(pq);
+            pop(pq);
+            var top_m: i32 = top_val(maxpq);
+            pop(maxpq);
+            best.cost += f64(top_m);
+            return best.cost + best_k;
+        }
+    "#;
+    let prog = parse_source(src).expect("debe parsear struct y heap/max_heap");
+    let cpp = compile_program_cpp(&prog, None).expect("debe compilar struct y heap");
+    assert!(cpp.contains("struct State {"));
+    assert!(cpp.contains("return State{n, c};"), "debe ordenar campos en literal C++17");
+    assert!(cpp.contains("graft::FixedHeap<double, State, false> pq = graft::alloc_heap<double, State, false>(_arena"));
+    assert!(cpp.contains("graft::FixedHeap<int32_t, int32_t, true> maxpq = graft::alloc_heap<int32_t, int32_t, true>(_arena"));
+    assert!(cpp.contains("pq.push(st.cost, st);"));
+    assert!(cpp.contains("pq.top_val()"));
+    assert!(cpp.contains("pq.top_key()"));
+    assert!(cpp.contains("pq.pop();"));
+}
+
+#[test]
+fn typechecker_catches_expression_struct_and_heap_errors() {
+    // 1. bool asignado a i32
+    let e1 = compile_program_cpp(
+        &parse_source("algo A() -> i32 { var x: i32 = true; return x; }").unwrap(),
+        None,
+    )
+    .unwrap_err();
+    assert!(e1.0.contains("error de tipos"), "e1={}", e1);
+
+    // 2. condición de if no booleana
+    let e2 = compile_program_cpp(
+        &parse_source("algo A() -> i32 { if 42 { return 1; } return 0; }").unwrap(),
+        None,
+    )
+    .unwrap_err();
+    assert!(e2.0.contains("bool"), "e2={}", e2);
+
+    // 3. campo inexistente en struct
+    let e3 = compile_program_cpp(
+        &parse_source("struct P { x: i32 } algo A() -> i32 { var p: P = P { x: 1 }; return p.y; }")
+            .unwrap(),
+        None,
+    )
+    .unwrap_err();
+    assert!(e3.0.contains("no tiene el campo 'y'"), "e3={}", e3);
+
+    // 4. struct recursivo prohibido (POD)
+    let e4 = compile_program_cpp(
+        &parse_source("struct Node { next: Node } algo A() -> i32 { return 0; }").unwrap(),
+        None,
+    )
+    .unwrap_err();
+    assert!(e4.0.contains("recursivo"), "e4={}", e4);
+
+    // 5. pop() sobre tipo no-heap
+    let e5 = compile_program_cpp(
+        &parse_source("algo A() -> i32 { var x: i32 = 1; pop(x); return x; }").unwrap(),
+        None,
+    )
+    .unwrap_err();
+    assert!(e5.0.contains("heap"), "e5={}", e5);
+
+    // 6. break fuera de bucle
+    let e6 = compile_program_cpp(
+        &parse_source("algo A() -> i32 { break; return 0; }").unwrap(),
+        None,
+    )
+    .unwrap_err();
+    assert!(e6.0.contains("bucle"), "e6={}", e6);
+}
+
+#[test]
+fn backend_compiles_weighted_graph_atomic_min_and_intersect_count() {
+    let src = r#"
+        algo WeightedSSSP(G: DiGraph<f32>, src: Vertex) -> prop<f32>(G) {
+            prop<f32> dist(G) = 1000000000.0;
+            dist[src] = 0.0;
+            for it in 0..4 {
+                @relax_pull:
+                edge_map(G)
+                    reduce(u, v, w) {
+                        dist[v] min= dist[u] + w;
+                    }
+                @relax_push:
+                edge_map(G)
+                    reduce(u, v, w) {
+                        dist[v] min= dist[u] + w;
+                    }
+            }
+            var tc: u32 = intersect_count(G, src, src);
+            if tc > 0 {
+                dist[src] = 0.0;
+            }
+            return dist;
+        }
+
+        schedule S for WeightedSSSP {
+            on @relax_pull { direction = pull; parallel = omp_static(min_grain = 64); }
+            on @relax_push { direction = push; parallel = omp_static(min_grain = 64); }
+        }
+    "#;
+    let prog = parse_source(src).expect("debe parsear DiGraph<f32>, reduce(u,v,w) e intersect_count");
+    let cpp = compile_program_cpp(&prog, Some("S")).expect("debe compilar grafo ponderado");
+    assert!(cpp.contains("G.in_weight<float>(_e)"), "pull ponderado debe leer in_weight<float>");
+    assert!(cpp.contains("G.out_weight<float>(_e)"), "push ponderado debe leer out_weight<float>");
+    assert!(cpp.contains("graft::atomic_min(&dist[v]"), "push paralelo min= debe usar atomic_min");
+    assert!(cpp.contains("graft::intersect_count(G, src, src)"), "debe emitir intersect_count");
+}

@@ -136,10 +136,7 @@ impl<'a> Lexer<'a> {
                     if self.eat(b'.') {
                         TokenKind::DotDot
                     } else {
-                        return Err(LexError {
-                            message: "carácter '.' inesperado (¿quisiste escribir '..'?)".to_string(),
-                            span: Span::new(start, self.pos, line, col),
-                        });
+                        TokenKind::Dot
                     }
                 }
                 other => {
@@ -267,6 +264,7 @@ impl<'a> Lexer<'a> {
         }
 
         let kind = match text {
+            "struct" => TokenKind::Struct,
             "fn" => TokenKind::Fn,
             "algo" => TokenKind::Algo,
             "schedule" => TokenKind::Schedule,
@@ -279,6 +277,8 @@ impl<'a> Lexer<'a> {
             "buf" => TokenKind::Buf,
             "arr" => TokenKind::Arr,
             "mat" => TokenKind::Mat,
+            "heap" => TokenKind::Heap,
+            "max_heap" => TokenKind::MaxHeap,
             "mut" => TokenKind::Mut,
             "if" => TokenKind::If,
             "else" => TokenKind::Else,

@@ -15,6 +15,7 @@ use crate::schedule_check::{
     check_and_resolve_schedule, DirectionPolicy, LayoutPolicy, ParallelPolicy, ResolvedSchedule,
     StageSchedule, TilePolicy,
 };
+use crate::typecheck::check_program;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -55,12 +56,20 @@ pub fn compile_program_cpp_ns(
     schedule_name: Option<&str>,
     namespace_name: Option<&str>,
 ) -> Result<String, CompileError> {
+    check_program(program).map_err(|e| CompileError(e.to_string()))?;
+
+    let mut structs: Vec<&StructDecl> = Vec::new();
+    let mut struct_map: HashMap<String, StructDecl> = HashMap::new();
     let mut algos: Vec<&AlgoDecl> = Vec::new();
     let mut schedules: Vec<&ScheduleDecl> = Vec::new();
     let mut fns: Vec<&FnDecl> = Vec::new();
 
     for item in &program.items {
         match item {
+            TopItem::Struct(s) => {
+                structs.push(s);
+                struct_map.insert(s.name.clone(), s.clone());
+            }
             TopItem::Algo(a) => algos.push(a),
             TopItem::Schedule(s) => schedules.push(s),
             TopItem::Fn(f) => fns.push(f),
@@ -96,8 +105,12 @@ pub fn compile_program_cpp_ns(
         writeln!(out, "namespace {} {{\n", ns).unwrap();
     }
 
+    for s in &structs {
+        emit_struct(&mut out, s);
+    }
+
     for f in &fns {
-        emit_fn(&mut out, f)?;
+        emit_fn(&mut out, f, &struct_map)?;
     }
 
     for algo in &algos {
@@ -129,7 +142,7 @@ pub fn compile_program_cpp_ns(
             None => ResolvedSchedule::default_for(&analysis),
         };
 
-        emit_algo_kernel(&mut out, algo, &analysis, &resolved)?;
+        emit_algo_kernel(&mut out, algo, &analysis, &resolved, &struct_map)?;
     }
 
     if let Some(ns) = namespace_name {
@@ -203,10 +216,30 @@ fn build_fusion_plans(
     (plans, eliminated_props)
 }
 
-fn emit_fn(out: &mut String, f: &FnDecl) -> Result<(), CompileError> {
+fn cpp_value_type(ty: &ValueType) -> String {
+    match ty {
+        ValueType::Scalar(s) => cpp_scalar(*s).to_string(),
+        ValueType::Struct(name) => name.clone(),
+    }
+}
+
+fn emit_struct(out: &mut String, s: &StructDecl) {
+    writeln!(out, "struct {} {{", s.name).unwrap();
+    for field in &s.fields {
+        writeln!(out, "    {} {};", cpp_value_type(&field.ty), field.name).unwrap();
+    }
+    writeln!(out, "}};\n").unwrap();
+}
+
+fn emit_fn(
+    out: &mut String,
+    f: &FnDecl,
+    structs: &HashMap<String, StructDecl>,
+) -> Result<(), CompileError> {
     let ret_cpp = match &f.ret_ty {
-        TypeExpr::Void => "void",
-        TypeExpr::Scalar(s) => cpp_scalar(*s),
+        TypeExpr::Void => "void".to_string(),
+        TypeExpr::Scalar(s) => cpp_scalar(*s).to_string(),
+        TypeExpr::Struct(name) => name.clone(),
         other => {
             return Err(CompileError(format!(
                 "función '{}' tiene tipo de retorno {:?} no soportado",
@@ -231,6 +264,7 @@ fn emit_fn(out: &mut String, f: &FnDecl) -> Result<(), CompileError> {
     let mut ctx = EmitCtx {
         analysis: &analysis,
         sched: &resolved,
+        structs,
         fusion_plans: HashMap::new(),
         eliminated_props: HashSet::new(),
         anon_counter: 0,
@@ -245,6 +279,7 @@ fn emit_algo_kernel(
     algo: &AlgoDecl,
     analysis: &AlgoAnalysis,
     sched: &ResolvedSchedule,
+    structs: &HashMap<String, StructDecl>,
 ) -> Result<(), CompileError> {
     let (fusion_plans, eliminated_props) = build_fusion_plans(analysis, sched);
 
@@ -313,6 +348,14 @@ fn emit_algo_kernel(
             }
             writeln!(out, "graft::Arena& _arena) {{").unwrap();
         }
+        TypeExpr::Struct(name) => {
+            write!(out, "inline {} {}_into(", name, algo.name).unwrap();
+            emit_params(out, &algo.params)?;
+            if !algo.params.is_empty() {
+                out.push_str(", ");
+            }
+            writeln!(out, "graft::Arena& _arena) {{").unwrap();
+        }
         TypeExpr::Void => {
             write!(out, "inline void {}_into(", algo.name).unwrap();
             emit_params(out, &algo.params)?;
@@ -342,6 +385,7 @@ fn emit_algo_kernel(
     let mut ctx = EmitCtx {
         analysis,
         sched,
+        structs,
         fusion_plans,
         eliminated_props,
         anon_counter: 0,
@@ -367,18 +411,36 @@ fn emit_params(out: &mut String, params: &[Param]) -> Result<(), CompileError> {
                     write!(out, "{} {}", cpp_scalar(*s), p.name).unwrap()
                 }
             }
+            TypeExpr::Struct(name) => {
+                if p.is_mut {
+                    write!(out, "{}& {}", name, p.name).unwrap()
+                } else {
+                    write!(out, "{} {}", name, p.name).unwrap()
+                }
+            }
             TypeExpr::Prop { elem, .. } => {
                 write!(out, "{}* GRAFT_RESTRICT {}", cpp_scalar(*elem), p.name).unwrap()
             }
             TypeExpr::Arr { elem } | TypeExpr::Buf { elem } => {
+                let cty = cpp_value_type(elem);
                 if p.is_mut {
-                    write!(out, "{}* GRAFT_RESTRICT {}", cpp_scalar(*elem), p.name).unwrap()
+                    write!(out, "{}* GRAFT_RESTRICT {}", cty, p.name).unwrap()
                 } else {
-                    write!(out, "const {}* GRAFT_RESTRICT {}", cpp_scalar(*elem), p.name).unwrap()
+                    write!(out, "const {}* GRAFT_RESTRICT {}", cty, p.name).unwrap()
                 }
             }
             TypeExpr::Mat { elem } => {
                 write!(out, "graft::Mat<{}> {}", cpp_scalar(*elem), p.name).unwrap()
+            }
+            TypeExpr::Heap { key, val, is_max } => {
+                let kty = cpp_scalar(*key);
+                let vty = cpp_value_type(val);
+                let max_s = if *is_max { "true" } else { "false" };
+                if p.is_mut {
+                    write!(out, "graft::FixedHeap<{}, {}, {}>& {}", kty, vty, max_s, p.name).unwrap()
+                } else {
+                    write!(out, "const graft::FixedHeap<{}, {}, {}>& {}", kty, vty, max_s, p.name).unwrap()
+                }
             }
             other => {
                 return Err(CompileError(format!(
@@ -394,12 +456,16 @@ fn emit_params(out: &mut String, params: &[Param]) -> Result<(), CompileError> {
 struct EmitCtx<'a> {
     analysis: &'a AlgoAnalysis,
     sched: &'a ResolvedSchedule,
+    structs: &'a HashMap<String, StructDecl>,
     fusion_plans: HashMap<String, FusionPlan>,
     eliminated_props: HashSet<String>,
     anon_counter: usize,
 }
 
 impl<'a> EmitCtx<'a> {
+    fn emit_e(&self, expr: &Expr) -> Result<String, CompileError> {
+        emit_expr_with_structs(expr, Some(self.structs))
+    }
     /// Emite una lista de sentencias detectando y aplicando fusiones `fuse(@A, @B)`
     /// con hoisting seguro de sentencias escalares intermedias.
     fn emit_block_stmts(
@@ -701,15 +767,23 @@ impl<'a> EmitCtx<'a> {
         match &stmt.kind {
             StmtKind::VarDecl { name, ty, init } => {
                 indent(out, level);
-                writeln!(
-                    out,
-                    "{} {} = static_cast<{}>({});",
-                    cpp_scalar(*ty),
-                    name,
-                    cpp_scalar(*ty),
-                    emit_expr(init)?
-                )
-                .unwrap();
+                let init_cpp = self.emit_e(init)?;
+                match ty {
+                    ValueType::Scalar(s) => {
+                        writeln!(
+                            out,
+                            "{} {} = static_cast<{}>({});",
+                            cpp_scalar(*s),
+                            name,
+                            cpp_scalar(*s),
+                            init_cpp
+                        )
+                        .unwrap();
+                    }
+                    ValueType::Struct(sname) => {
+                        writeln!(out, "{} {} = {};", sname, name, init_cpp).unwrap();
+                    }
+                }
             }
             StmtKind::PropDecl {
                 name,
@@ -806,7 +880,7 @@ impl<'a> EmitCtx<'a> {
                 elem,
                 capacity,
             } => {
-                let cty = cpp_scalar(*elem);
+                let cty = cpp_value_type(elem);
                 indent(out, level);
                 writeln!(
                     out,
@@ -814,7 +888,7 @@ impl<'a> EmitCtx<'a> {
                     cty,
                     name,
                     cty,
-                    emit_expr(capacity)?
+                    self.emit_e(capacity)?
                 )
                 .unwrap();
             }
@@ -824,9 +898,9 @@ impl<'a> EmitCtx<'a> {
                 len,
                 init,
             } => {
-                let cty = cpp_scalar(*elem);
+                let cty = cpp_value_type(elem);
                 indent(out, level);
-                writeln!(out, "const size_t _len_{} = static_cast<size_t>({});", name, emit_expr(len)?).unwrap();
+                writeln!(out, "const size_t _len_{} = static_cast<size_t>({});", name, self.emit_e(len)?).unwrap();
                 indent(out, level);
                 writeln!(
                     out,
@@ -843,11 +917,18 @@ impl<'a> EmitCtx<'a> {
                     indent(out, level);
                     if is_zero {
                         writeln!(out, "std::memset({}, 0, _len_{} * sizeof({}));", name, name, cty).unwrap();
-                    } else {
+                    } else if matches!(elem, ValueType::Scalar(_)) {
                         writeln!(
                             out,
                             "{{ const {} _iv = static_cast<{}>({}); for (size_t _i = 0; _i < _len_{}; ++_i) {}[_i] = _iv; }}",
-                            cty, cty, emit_expr(init_e)?, name, name
+                            cty, cty, self.emit_e(init_e)?, name, name
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(
+                            out,
+                            "{{ const {} _iv = {}; for (size_t _i = 0; _i < _len_{}; ++_i) {}[_i] = _iv; }}",
+                            cty, self.emit_e(init_e)?, name, name
                         )
                         .unwrap();
                     }
@@ -896,6 +977,31 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
             }
+            StmtKind::HeapDecl {
+                name,
+                key_ty,
+                val_ty,
+                is_max,
+                capacity,
+            } => {
+                let kty = cpp_scalar(*key_ty);
+                let vty = cpp_value_type(val_ty);
+                let max_s = if *is_max { "true" } else { "false" };
+                indent(out, level);
+                writeln!(
+                    out,
+                    "graft::FixedHeap<{}, {}, {}> {} = graft::alloc_heap<{}, {}, {}>(_arena, static_cast<uint32_t>({}));",
+                    kty,
+                    vty,
+                    max_s,
+                    name,
+                    kty,
+                    vty,
+                    max_s,
+                    self.emit_e(capacity)?
+                )
+                .unwrap();
+            }
             StmtKind::Assign { target, op, value } => {
                 // Dead-store elimination si escribe sobre una propiedad eliminada por fusión
                 if let ExprKind::Index { base, .. } = &target.kind {
@@ -906,8 +1012,8 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
                 indent(out, level);
-                let t = emit_expr(target)?;
-                let v = emit_expr(value)?;
+                let t = self.emit_e(target)?;
+                let v = self.emit_e(value)?;
                 match op {
                     AssignOp::Assign => writeln!(out, "{} = {};", t, v).unwrap(),
                     AssignOp::AddEq => writeln!(out, "{} += {};", t, v).unwrap(),
@@ -943,7 +1049,30 @@ impl<'a> EmitCtx<'a> {
                         }
                         "clear" if args.len() == 1 => {
                             indent(out, level);
-                            writeln!(out, "{}.clear();", emit_expr(&args[0])?).unwrap();
+                            writeln!(out, "{}.clear();", self.emit_e(&args[0])?).unwrap();
+                            return Ok(());
+                        }
+                        "push" if args.len() == 3 => {
+                            indent(out, level);
+                            writeln!(
+                                out,
+                                "{}.push({}, {});",
+                                self.emit_e(&args[0])?,
+                                self.emit_e(&args[1])?,
+                                self.emit_e(&args[2])?
+                            )
+                            .unwrap();
+                            return Ok(());
+                        }
+                        "push" if args.len() == 2 => {
+                            indent(out, level);
+                            let v = self.emit_e(&args[1])?;
+                            writeln!(out, "{}.push({}, {});", self.emit_e(&args[0])?, v, v).unwrap();
+                            return Ok(());
+                        }
+                        "pop" if args.len() == 1 => {
+                            indent(out, level);
+                            writeln!(out, "{}.pop();", self.emit_e(&args[0])?).unwrap();
                             return Ok(());
                         }
                         "fill" if args.len() == 3 => {
@@ -985,7 +1114,7 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
                 indent(out, level);
-                writeln!(out, "{};", emit_expr(expr)?).unwrap();
+                writeln!(out, "{};", self.emit_e(expr)?).unwrap();
             }
             StmtKind::If {
                 cond,
@@ -1270,7 +1399,7 @@ impl<'a> EmitCtx<'a> {
                 if self.analysis.returned_prop.is_some() {
                     writeln!(out, "return;").unwrap();
                 } else if let Some(e) = opt {
-                    writeln!(out, "return {};", emit_expr(e)?).unwrap();
+                    writeln!(out, "return {};", self.emit_e(e)?).unwrap();
                 } else {
                     writeln!(out, "return;").unwrap();
                 }
@@ -1724,7 +1853,71 @@ impl<'a> EmitCtx<'a> {
                 Ok(())
             }
             DirectionPolicy::Push | DirectionPolicy::Hybrid { .. } => {
-                self.emit_edge_map_generic_push(out, em, level)
+                if red.op == AssignOp::MinEq && build_omp_for_pragma(ss.parallel, &[]).is_some() {
+                    let pragma = build_omp_for_pragma(ss.parallel, &[]).unwrap();
+                    let wty = self.analysis.graphs.get(&em.graph).and_then(|g| g.weight);
+                    let rhs_s = emit_expr(&red.rhs)?;
+                    indent(out, level);
+                    writeln!(out, "{{").unwrap();
+                    if let Some(src_set) = &em.src_set {
+                        indent(out, level + 1);
+                        writeln!(out, "{}.to_sparse();", src_set).unwrap();
+                        indent(out, level + 1);
+                        writeln!(out, "const int64_t _fn = static_cast<int64_t>({}.size());", src_set).unwrap();
+                        indent(out, level + 1);
+                        writeln!(out, "{}", pragma).unwrap();
+                        indent(out, level + 1);
+                        writeln!(out, "for (int64_t _fi = 0; _fi < _fn; ++_fi) {{").unwrap();
+                        indent(out, level + 2);
+                        writeln!(out, "const uint32_t {} = {}.sparse[_fi];", em.src_var, src_set).unwrap();
+                    } else {
+                        indent(out, level + 1);
+                        writeln!(out, "const int64_t _fn = static_cast<int64_t>({}.num_vertices);", em.graph).unwrap();
+                        indent(out, level + 1);
+                        writeln!(out, "{}", pragma).unwrap();
+                        indent(out, level + 1);
+                        writeln!(out, "for (int64_t _fi = 0; _fi < _fn; ++_fi) {{").unwrap();
+                        indent(out, level + 2);
+                        writeln!(out, "const uint32_t {} = static_cast<uint32_t>(_fi);", em.src_var).unwrap();
+                    }
+                    indent(out, level + 2);
+                    writeln!(
+                        out,
+                        "for (uint32_t _e = {}.out_row_ptr[{}]; _e < {}.out_row_ptr[{} + 1]; ++_e) {{",
+                        em.graph, em.src_var, em.graph, em.src_var
+                    )
+                    .unwrap();
+                    indent(out, level + 3);
+                    writeln!(out, "const uint32_t {} = {}.out_col_idx[_e];", em.dst_var, em.graph).unwrap();
+                    if let (Some(wvar), Some(wt)) = (&em.weight_var, wty) {
+                        indent(out, level + 3);
+                        writeln!(
+                            out,
+                            "const {} {} = {}.out_weight<{}>(_e);",
+                            cpp_scalar(wt),
+                            wvar,
+                            em.graph,
+                            cpp_scalar(wt)
+                        )
+                        .unwrap();
+                    }
+                    indent(out, level + 3);
+                    writeln!(
+                        out,
+                        "graft::atomic_min(&{}[{}], static_cast<{}>({}));",
+                        red.dst_prop, em.dst_var, cty, rhs_s
+                    )
+                    .unwrap();
+                    indent(out, level + 2);
+                    writeln!(out, "}}").unwrap();
+                    indent(out, level + 1);
+                    writeln!(out, "}}").unwrap();
+                    indent(out, level);
+                    writeln!(out, "}}").unwrap();
+                    Ok(())
+                } else {
+                    self.emit_edge_map_generic_push(out, em, level)
+                }
             }
         }
     }
@@ -1843,12 +2036,26 @@ impl<'a> EmitCtx<'a> {
                 writeln!(out, "for (uint32_t _e = _e_start; _e < _e_end; ++_e) {{").unwrap();
                 indent(out, lvl + 2);
                 writeln!(out, "const uint32_t {} = _in_col[_e];", em.src_var).unwrap();
+                if let Some(wvar) = &em.weight_var {
+                    if let Some(wty) = self.analysis.graphs.get(&em.graph).and_then(|g| g.weight) {
+                        indent(out, lvl + 2);
+                        writeln!(
+                            out,
+                            "const {} {} = {}.in_weight<{}>(_e);",
+                            cpp_scalar(wty),
+                            wvar,
+                            em.graph,
+                            cpp_scalar(wty)
+                        )
+                        .unwrap();
+                    }
+                }
                 indent(out, lvl + 2);
                 let rhs_s = emit_expr(&red.rhs)?;
                 match red.op {
                     AssignOp::AddEq => writeln!(out, "_acc += {};", rhs_s).unwrap(),
-                    AssignOp::MinEq => writeln!(out, "_acc = std::min(_acc, {});", rhs_s).unwrap(),
-                    AssignOp::MaxEq => writeln!(out, "_acc = std::max(_acc, {});", rhs_s).unwrap(),
+                    AssignOp::MinEq => writeln!(out, "_acc = std::min(_acc, static_cast<{}>({}));", cty, rhs_s).unwrap(),
+                    AssignOp::MaxEq => writeln!(out, "_acc = std::max(_acc, static_cast<{}>({}));", cty, rhs_s).unwrap(),
                     AssignOp::BitOrEq => writeln!(out, "_acc |= {};", rhs_s).unwrap(),
                     AssignOp::BitAndEq => writeln!(out, "_acc &= {};", rhs_s).unwrap(),
                     AssignOp::Assign | AssignOp::SubEq | AssignOp::MulEq => unreachable!(),
@@ -2485,6 +2692,20 @@ impl<'a> EmitCtx<'a> {
         .unwrap();
         indent(out, level + 2);
         writeln!(out, "const uint32_t {} = {}.out_col_idx[_e];", em.dst_var, em.graph).unwrap();
+        if let Some(wvar) = &em.weight_var {
+            if let Some(wty) = self.analysis.graphs.get(&em.graph).and_then(|g| g.weight) {
+                indent(out, level + 2);
+                writeln!(
+                    out,
+                    "const {} {} = {}.out_weight<{}>(_e);",
+                    cpp_scalar(wty),
+                    wvar,
+                    em.graph,
+                    cpp_scalar(wty)
+                )
+                .unwrap();
+            }
+        }
 
         let body_lvl = if let Some(c) = &em.cond {
             indent(out, level + 2);
@@ -2547,7 +2768,7 @@ impl<'a> EmitCtx<'a> {
         if j1_s != var { return Ok(false); }
 
         // S2: var d: i32 = i32(sqrt(...) + 0.5);
-        let StmtKind::VarDecl { ty: ScalarType::I32, .. } = &body.stmts[2].kind else { return Ok(false) };
+        let StmtKind::VarDecl { ty: ValueType::Scalar(ScalarType::I32), .. } = &body.stmts[2].kind else { return Ok(false) };
 
         // S3: W[i, j] = d;
         let StmtKind::Assign { target: t3, op: AssignOp::Assign, .. } = &body.stmts[3].kind else { return Ok(false) };
@@ -2655,7 +2876,7 @@ fn try_build_avx2_vm_plan(
     for stmt in &vm.body.stmts {
         match &stmt.kind {
             StmtKind::VarDecl { name, ty, init } => {
-                if *ty != ScalarType::F32 {
+                if *ty != ValueType::Scalar(ScalarType::F32) {
                     return None;
                 }
                 let vx = lower_expr_avx2(init, vvar, analysis, &local_vecs, &mut need_sign_mask)?;
@@ -2867,15 +3088,23 @@ fn emit_stmt_with_prop_subst(
     match &stmt.kind {
         StmtKind::VarDecl { name, ty, init } => {
             indent(out, level);
-            writeln!(
-                out,
-                "{} {} = static_cast<{}>({});",
-                cpp_scalar(*ty),
-                name,
-                cpp_scalar(*ty),
-                emit_expr_subst(init, prop_name, vvar, replacement)?
-            )
-            .unwrap();
+            let rhs = emit_expr_subst(init, prop_name, vvar, replacement)?;
+            match ty {
+                ValueType::Scalar(s) => {
+                    writeln!(
+                        out,
+                        "{} {} = static_cast<{}>({});",
+                        cpp_scalar(*s),
+                        name,
+                        cpp_scalar(*s),
+                        rhs
+                    )
+                    .unwrap();
+                }
+                ValueType::Struct(sn) => {
+                    writeln!(out, "{} {} = {};", sn, name, rhs).unwrap();
+                }
+            }
         }
         StmtKind::Assign { target, op, value } => {
             indent(out, level);
@@ -3126,6 +3355,13 @@ fn binop_str(op: BinOp) -> &'static str {
 }
 
 fn emit_expr(expr: &Expr) -> Result<String, CompileError> {
+    emit_expr_with_structs(expr, None)
+}
+
+fn emit_expr_with_structs(
+    expr: &Expr,
+    structs: Option<&HashMap<String, StructDecl>>,
+) -> Result<String, CompileError> {
     match &expr.kind {
         ExprKind::Int(v) => Ok(v.to_string()),
         ExprKind::Float(v) => {
@@ -3143,59 +3379,120 @@ fn emit_expr(expr: &Expr) -> Result<String, CompileError> {
                 UnaryOp::Neg => "-",
                 UnaryOp::Not => "!",
             };
-            Ok(format!("({}{})", op_s, emit_expr(expr)?))
+            Ok(format!("({}{})", op_s, emit_expr_with_structs(expr, structs)?))
         }
         ExprKind::Binary { op, lhs, rhs } => Ok(format!(
             "({} {} {})",
-            emit_expr(lhs)?,
+            emit_expr_with_structs(lhs, structs)?,
             binop_str(*op),
-            emit_expr(rhs)?
+            emit_expr_with_structs(rhs, structs)?
         )),
-        ExprKind::Index { base, index } => {
-            Ok(format!("{}[{}]", emit_expr(base)?, emit_expr(index)?))
+        ExprKind::Index { base, index } => Ok(format!(
+            "{}[{}]",
+            emit_expr_with_structs(base, structs)?,
+            emit_expr_with_structs(index, structs)?
+        )),
+        ExprKind::Index2D { base, row, col } => Ok(format!(
+            "{}({}, {})",
+            emit_expr_with_structs(base, structs)?,
+            emit_expr_with_structs(row, structs)?,
+            emit_expr_with_structs(col, structs)?
+        )),
+        ExprKind::Field { base, field } => {
+            Ok(format!("{}.{}", emit_expr_with_structs(base, structs)?, field))
         }
-        ExprKind::Index2D { base, row, col } => {
-            Ok(format!("{}({}, {})", emit_expr(base)?, emit_expr(row)?, emit_expr(col)?))
+        ExprKind::StructLit { name, fields } => {
+            if let Some(smap) = structs {
+                if let Some(decl) = smap.get(name) {
+                    let mut ordered = Vec::with_capacity(decl.fields.len());
+                    for df in &decl.fields {
+                        let (_, fexpr) = fields
+                            .iter()
+                            .find(|(fnm, _)| fnm == &df.name)
+                            .ok_or_else(|| {
+                                CompileError(format!(
+                                    "literal de struct '{}' no inicializa el campo '{}'",
+                                    name, df.name
+                                ))
+                            })?;
+                        ordered.push(emit_expr_with_structs(fexpr, structs)?);
+                    }
+                    return Ok(format!("{}{{{}}}", name, ordered.join(", ")));
+                }
+            }
+            let mut vals = Vec::with_capacity(fields.len());
+            for (_, fexpr) in fields {
+                vals.push(emit_expr_with_structs(fexpr, structs)?);
+            }
+            Ok(format!("{}{{{}}}", name, vals.join(", ")))
         }
-        ExprKind::Cast { ty, expr } => {
-            Ok(format!("static_cast<{}>({})", cpp_scalar(*ty), emit_expr(expr)?))
-        }
+        ExprKind::Cast { ty, expr } => Ok(format!(
+            "static_cast<{}>({})",
+            cpp_scalar(*ty),
+            emit_expr_with_structs(expr, structs)?
+        )),
         ExprKind::Call { callee, args } => match callee.as_str() {
-            "empty" if args.len() == 1 => Ok(format!("{}.empty()", emit_expr(&args[0])?)),
-            "size" if args.len() == 1 => Ok(format!("{}.size()", emit_expr(&args[0])?)),
-            "num_vertices" if args.len() == 1 => {
-                Ok(format!("{}.num_vertices", emit_expr(&args[0])?))
+            "empty" if args.len() == 1 => {
+                Ok(format!("{}.empty()", emit_expr_with_structs(&args[0], structs)?))
             }
-            "num_edges" if args.len() == 1 => Ok(format!("{}.num_edges", emit_expr(&args[0])?)),
-            "degree" if args.len() == 2 => {
-                Ok(format!("{}.degree({})", emit_expr(&args[0])?, emit_expr(&args[1])?))
+            "size" if args.len() == 1 => {
+                Ok(format!("{}.size()", emit_expr_with_structs(&args[0], structs)?))
             }
+            "top_key" if args.len() == 1 => {
+                Ok(format!("{}.top_key()", emit_expr_with_structs(&args[0], structs)?))
+            }
+            "top_val" if args.len() == 1 => {
+                Ok(format!("{}.top_val()", emit_expr_with_structs(&args[0], structs)?))
+            }
+            "num_vertices" if args.len() == 1 => Ok(format!(
+                "{}.num_vertices",
+                emit_expr_with_structs(&args[0], structs)?
+            )),
+            "num_edges" if args.len() == 1 => Ok(format!(
+                "{}.num_edges",
+                emit_expr_with_structs(&args[0], structs)?
+            )),
+            "degree" if args.len() == 2 => Ok(format!(
+                "{}.degree({})",
+                emit_expr_with_structs(&args[0], structs)?,
+                emit_expr_with_structs(&args[1], structs)?
+            )),
             "out_degree" if args.len() == 2 => Ok(format!(
                 "{}.out_degree({})",
-                emit_expr(&args[0])?,
-                emit_expr(&args[1])?
+                emit_expr_with_structs(&args[0], structs)?,
+                emit_expr_with_structs(&args[1], structs)?
             )),
             "in_degree" if args.len() == 2 => Ok(format!(
                 "{}.in_degree({})",
-                emit_expr(&args[0])?,
-                emit_expr(&args[1])?
+                emit_expr_with_structs(&args[0], structs)?,
+                emit_expr_with_structs(&args[1], structs)?
             )),
-            "abs" if args.len() == 1 => Ok(format!("std::abs({})", emit_expr(&args[0])?)),
-            "sqrt" if args.len() == 1 => Ok(format!("std::sqrt({})", emit_expr(&args[0])?)),
+            "intersect_count" if args.len() == 3 => Ok(format!(
+                "graft::intersect_count({}, {}, {})",
+                emit_expr_with_structs(&args[0], structs)?,
+                emit_expr_with_structs(&args[1], structs)?,
+                emit_expr_with_structs(&args[2], structs)?
+            )),
+            "abs" if args.len() == 1 => {
+                Ok(format!("std::abs({})", emit_expr_with_structs(&args[0], structs)?))
+            }
+            "sqrt" if args.len() == 1 => {
+                Ok(format!("std::sqrt({})", emit_expr_with_structs(&args[0], structs)?))
+            }
             "min" if args.len() == 2 => Ok(format!(
                 "std::min({}, {})",
-                emit_expr(&args[0])?,
-                emit_expr(&args[1])?
+                emit_expr_with_structs(&args[0], structs)?,
+                emit_expr_with_structs(&args[1], structs)?
             )),
             "max" if args.len() == 2 => Ok(format!(
                 "std::max({}, {})",
-                emit_expr(&args[0])?,
-                emit_expr(&args[1])?
+                emit_expr_with_structs(&args[0], structs)?,
+                emit_expr_with_structs(&args[1], structs)?
             )),
             other => {
                 let mut rendered = Vec::with_capacity(args.len());
                 for a in args {
-                    rendered.push(emit_expr(a)?);
+                    rendered.push(emit_expr_with_structs(a, structs)?);
                 }
                 Ok(format!("{}({})", other, rendered.join(", ")))
             }

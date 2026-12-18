@@ -4,6 +4,7 @@ use graftc::ir::analyze_algo;
 use graftc::parser::parse_source;
 use graftc::runner::{execute_build, execute_run, BuildOptions, RunOptions};
 use graftc::schedule_check::check_and_resolve_schedule;
+use graftc::typecheck::check_program;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -98,6 +99,10 @@ fn main() {
 
     match cmd {
         "check" => {
+            if let Err(e) = check_program(&program) {
+                eprintln!("{}: {}", input_path, e);
+                process::exit(1);
+            }
             let algos: Vec<_> = program
                 .items
                 .iter()
