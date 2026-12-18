@@ -1,10 +1,12 @@
+use graftc::ast::TopItem;
 use graftc::codegen_cpp::compile_program_cpp_ns;
 use graftc::ir::analyze_algo;
 use graftc::parser::parse_source;
+use graftc::runner::{execute_build, execute_run, BuildOptions, RunOptions};
 use graftc::schedule_check::check_and_resolve_schedule;
-use graftc::ast::TopItem;
 use std::env;
 use std::fs;
+use std::path::PathBuf;
 use std::process;
 
 fn print_usage() {
@@ -12,6 +14,8 @@ fn print_usage() {
     eprintln!("  graftc check <archivo.grf> [--schedule <Nombre>]");
     eprintln!("  graftc ast <archivo.grf>");
     eprintln!("  graftc emit-cpp <archivo.grf> [--schedule <Nombre>] [--namespace <ns>] [-o out.hpp]");
+    eprintln!("  graftc run <archivo.grf> [--schedule <Nombre>] [--algo <Nombre>] [--namespace <ns>] [--time] [--keep-temp] [--verbose] [-- <args...>]");
+    eprintln!("  graftc build <archivo.grf> [--schedule <Nombre>] [--algo <Nombre>] [--namespace <ns>] [-o <salida>] [--keep-temp] [--verbose]");
 }
 
 fn main() {
@@ -25,23 +29,48 @@ fn main() {
     let input_path = &args[2];
 
     let mut schedule_name: Option<String> = None;
+    let mut algo_name: Option<String> = None;
     let mut namespace_name: Option<String> = None;
     let mut out_path: Option<String> = None;
+    let mut measure_time = false;
+    let mut keep_temp = false;
+    let mut verbose = false;
+    let mut prog_args: Vec<String> = Vec::new();
 
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
+            "--" if cmd == "run" => {
+                prog_args.extend_from_slice(&args[i + 1..]);
+                break;
+            }
             "--schedule" | "-s" if i + 1 < args.len() => {
                 schedule_name = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--algo" | "-a" if i + 1 < args.len() && matches!(cmd, "run" | "build") => {
+                algo_name = Some(args[i + 1].clone());
                 i += 2;
             }
             "--namespace" | "-n" if i + 1 < args.len() => {
                 namespace_name = Some(args[i + 1].clone());
                 i += 2;
             }
-            "-o" if i + 1 < args.len() => {
+            "-o" if i + 1 < args.len() && matches!(cmd, "emit-cpp" | "build") => {
                 out_path = Some(args[i + 1].clone());
                 i += 2;
+            }
+            "--time" if cmd == "run" => {
+                measure_time = true;
+                i += 1;
+            }
+            "--keep-temp" if matches!(cmd, "run" | "build") => {
+                keep_temp = true;
+                i += 1;
+            }
+            "--verbose" | "-v" if matches!(cmd, "run" | "build") => {
+                verbose = true;
+                i += 1;
             }
             other => {
                 eprintln!("opción desconocida '{}'", other);
@@ -136,6 +165,45 @@ fn main() {
                 println!("Emitido C++17+OpenMP en {}", path);
             } else {
                 print!("{}", cpp);
+            }
+        }
+        "run" => {
+            let opts = RunOptions {
+                input_path: PathBuf::from(input_path),
+                schedule: schedule_name,
+                algo: algo_name,
+                namespace: namespace_name,
+                measure_time,
+                keep_temp,
+                verbose,
+                prog_args,
+            };
+            match execute_run(&program, &opts) {
+                Ok(code) => process::exit(code),
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "build" => {
+            let opts = BuildOptions {
+                input_path: PathBuf::from(input_path),
+                schedule: schedule_name,
+                algo: algo_name,
+                namespace: namespace_name,
+                output_path: out_path.map(PathBuf::from),
+                keep_temp,
+                verbose,
+            };
+            match execute_build(&program, &opts) {
+                Ok(bin_path) => {
+                    println!("Compilado ejecutable en {}", bin_path.display());
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                }
             }
         }
         other => {

@@ -8,10 +8,12 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #ifdef _OPENMP
@@ -41,10 +43,16 @@ namespace graft {
 constexpr size_t CACHE_LINE = 64;
 
 GRAFT_FORCEINLINE size_t align_up(size_t n, size_t align = CACHE_LINE) {
+    if (GRAFT_UNLIKELY(n > std::numeric_limits<size_t>::max() - (align - 1))) {
+        return std::numeric_limits<size_t>::max();
+    }
     return (n + align - 1) & ~(align - 1);
 }
 
 GRAFT_FORCEINLINE void* aligned_alloc_bytes(size_t bytes, size_t align = CACHE_LINE) {
+    if (GRAFT_UNLIKELY(bytes > std::numeric_limits<size_t>::max() - (align - 1))) {
+        return nullptr;
+    }
     size_t sz = align_up(bytes == 0 ? align : bytes, align);
 #if defined(_MSC_VER)
     return _aligned_malloc(sz, align);
@@ -190,45 +198,178 @@ GRAFT_FORCEINLINE int thread_id() {
 }
 
 // ----------------------------------------------------------------------------
-// Arena explícita alineada a línea de caché (64B)
+// Arena explícita por bloques encadenados alineados a línea de caché (64B)
+// Camino rápido: 1 comparación (bytes > capacity - offset) sin indirección.
+// Camino lento: encadena un bloque nuevo sin invalidar punteros ya entregados.
 // ----------------------------------------------------------------------------
 
 struct Arena {
+    struct Block {
+        uint8_t* ptr = nullptr;
+        size_t cap = 0;
+        Block* next = nullptr;
+    };
+
+    static constexpr size_t DEFAULT_GROW_BYTES = 16ull * 1024ull * 1024ull; // 16 MiB
+
     uint8_t* base = nullptr;
     size_t capacity = 0;
     size_t offset = 0;
+    Block* head = nullptr;
+    Block* current = nullptr;
 
     Arena() = default;
     explicit Arena(size_t bytes) { reserve(bytes); }
 
     ~Arena() {
-        aligned_free_bytes(base);
+        free_all_blocks();
     }
 
     Arena(const Arena&) = delete;
     Arena& operator=(const Arena&) = delete;
 
+    static void fail_oom(size_t requested_bytes) {
+        double mib = static_cast<double>(requested_bytes) / (1024.0 * 1024.0);
+        std::fprintf(
+            stderr,
+            "graft: out of memory al reservar %zu bytes (%.2f MiB) en Arena\n",
+            requested_bytes,
+            mib
+        );
+        std::fflush(stderr);
+        std::exit(137);
+    }
+
+    static void fail_overflow(const char* what, size_t a, size_t b) {
+        std::fprintf(
+            stderr,
+            "graft: overflow de tamaño en Arena (%s: %zu * %zu)\n",
+            what,
+            a,
+            b
+        );
+        std::fflush(stderr);
+        std::exit(137);
+    }
+
+    void free_all_blocks() {
+        Block* b = head;
+        while (b != nullptr) {
+            Block* nxt = b->next;
+            aligned_free_bytes(b->ptr);
+            std::free(b);
+            b = nxt;
+        }
+        head = nullptr;
+        current = nullptr;
+        base = nullptr;
+        capacity = 0;
+        offset = 0;
+    }
+
+    Block* allocate_block(size_t need_bytes, size_t preferred_bytes) {
+        size_t target = (preferred_bytes > need_bytes) ? preferred_bytes : need_bytes;
+        void* mem = aligned_alloc_bytes(target, CACHE_LINE);
+        if (mem == nullptr && target > need_bytes) {
+            // Reintentar con el tamaño exacto solicitado si el crecimiento heurístico no cupo
+            target = need_bytes;
+            mem = aligned_alloc_bytes(target, CACHE_LINE);
+        }
+        if (mem == nullptr) {
+            fail_oom(need_bytes);
+        }
+        Block* blk = static_cast<Block*>(std::malloc(sizeof(Block)));
+        if (blk == nullptr) {
+            aligned_free_bytes(mem);
+            fail_oom(sizeof(Block));
+        }
+        blk->ptr = static_cast<uint8_t*>(mem);
+        blk->cap = align_up(target == 0 ? CACHE_LINE : target, CACHE_LINE);
+        blk->next = nullptr;
+        return blk;
+    }
+
     void reserve(size_t bytes) {
-        size_t need = align_up(bytes, CACHE_LINE);
-        if (need <= capacity && base != nullptr) {
-            offset = 0;
+        if (GRAFT_UNLIKELY(bytes > std::numeric_limits<size_t>::max() - CACHE_LINE)) {
+            fail_oom(bytes);
+        }
+        size_t need = align_up(bytes == 0 ? CACHE_LINE : bytes, CACHE_LINE);
+        if (head != nullptr && need <= head->cap) {
+            reset();
             return;
         }
-        aligned_free_bytes(base);
-        base = static_cast<uint8_t*>(aligned_alloc_bytes(need, CACHE_LINE));
-        capacity = need;
+        free_all_blocks();
+        Block* blk = allocate_block(need, need);
+        head = blk;
+        current = blk;
+        base = blk->ptr;
+        capacity = blk->cap;
         offset = 0;
     }
 
     GRAFT_FORCEINLINE void reset() {
+        if (head != nullptr) {
+            current = head;
+            base = head->ptr;
+            capacity = head->cap;
+        }
+        offset = 0;
+    }
+
+    void grow_for(size_t need_bytes) {
+        // 1. Reusar bloques ya encadenados tras un reset() si alguno tiene capacidad suficiente
+        if (current != nullptr) {
+            Block* scan = current->next;
+            while (scan != nullptr) {
+                if (scan->cap >= need_bytes) {
+                    current = scan;
+                    base = scan->ptr;
+                    capacity = scan->cap;
+                    offset = 0;
+                    return;
+                }
+                scan = scan->next;
+            }
+        }
+
+        // 2. Calcular tamaño de crecimiento sin overflow (min 16 MiB, 2x bloque actual, o need_bytes)
+        size_t doubled = (capacity <= std::numeric_limits<size_t>::max() / 2)
+            ? (capacity * 2)
+            : capacity;
+        size_t grow_sz = std::max(need_bytes, std::max(DEFAULT_GROW_BYTES, doubled));
+        if (grow_sz > std::numeric_limits<size_t>::max() - CACHE_LINE) {
+            grow_sz = need_bytes;
+        } else {
+            grow_sz = align_up(grow_sz, CACHE_LINE);
+        }
+
+        Block* blk = allocate_block(need_bytes, grow_sz);
+        if (head == nullptr) {
+            head = blk;
+        } else {
+            // Insertar al final de la cadena para no invalidar ningún bloque previo
+            Block* tail = current;
+            while (tail->next != nullptr) {
+                tail = tail->next;
+            }
+            tail->next = blk;
+        }
+        current = blk;
+        base = blk->ptr;
+        capacity = blk->cap;
         offset = 0;
     }
 
     template <typename T>
     GRAFT_FORCEINLINE T* alloc(size_t count) {
-        size_t bytes = align_up(count * sizeof(T), CACHE_LINE);
-        if (GRAFT_UNLIKELY(offset + bytes > capacity)) {
-            std::abort();
+        constexpr size_t max_count = (std::numeric_limits<size_t>::max() - CACHE_LINE) / sizeof(T);
+        if (GRAFT_UNLIKELY(count > max_count)) {
+            fail_overflow("alloc<T>", count, sizeof(T));
+        }
+        size_t raw_bytes = count * sizeof(T);
+        size_t bytes = align_up(raw_bytes == 0 ? CACHE_LINE : raw_bytes, CACHE_LINE);
+        if (GRAFT_UNLIKELY(bytes > capacity - offset)) {
+            grow_for(bytes);
         }
         T* ptr = reinterpret_cast<T*>(base + offset);
         offset += bytes;
@@ -640,10 +781,16 @@ struct Mat {
 
 template <typename T>
 GRAFT_FORCEINLINE Mat<T> alloc_mat(Arena& arena, uint32_t rows, uint32_t cols) {
+    size_t r = static_cast<size_t>(rows);
+    size_t c = static_cast<size_t>(cols);
+    if (GRAFT_UNLIKELY(r > 0 && c > std::numeric_limits<size_t>::max() / r)) {
+        Arena::fail_overflow("alloc_mat", r, c);
+    }
+    size_t total = r * c;
     Mat<T> m;
     m.rows = rows;
     m.cols = cols;
-    m.data = arena.alloc<T>(std::max<size_t>(1, static_cast<size_t>(rows) * static_cast<size_t>(cols)));
+    m.data = arena.alloc<T>(total == 0 ? 1u : total);
     return m;
 }
 

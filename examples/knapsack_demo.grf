@@ -1,0 +1,32 @@
+algo KnapsackDemo() -> i32 {
+    var n: i32 = 4;
+    var cap: i32 = 7;
+
+    arr<i32> w(n);
+    arr<i32> val(n);
+    w[0] = 1; val[0] = 1;
+    w[1] = 3; val[1] = 4;
+    w[2] = 4; val[2] = 5;
+    w[3] = 5; val[3] = 7;
+
+    arr<i32> dp(cap + 1);
+    fill(dp, cap + 1, 0);
+
+    for i in 0..n {
+        var wi: i32 = w[i];
+        var vi: i32 = val[i];
+        var c: i32 = cap;
+        while c >= wi {
+            var cand: i32 = dp[c - wi] + vi;
+            if cand > dp[c] {
+                dp[c] = cand;
+            }
+            c -= 1;
+        }
+    }
+
+    return dp[cap]; // Resultado esperado: 9
+}
+
+schedule SerialKnapsack for KnapsackDemo {
+}

@@ -7,4 +7,8 @@
 
 # Algoritmos privados locales (excluidos del repositorio)
 examples/tsp_solver.grf
+examples/kattis_tsp_v11.grf
+examples/kattis_tsp_v11_main.cpp
+examples/tsp_heuristic.grf
+examples/demo_main.cpp
 bench/bench_tsp.cpp

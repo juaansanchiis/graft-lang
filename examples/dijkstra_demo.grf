@@ -1,0 +1,97 @@
+algo DijkstraDemo(n: i32) -> f64 {
+    if n < 2 {
+        return 0.0;
+    }
+
+    var nm1: i32 = n - 1;
+    mat<i32> W(n, n);
+    arr<i32> ord(n);
+    arr<i32> pos(n);
+    arr<i32> pref(n);
+
+    // 1. Permutacion determinista (0 al inicio y n-1 al final)
+    //    para desordenar el camino optimo en memoria.
+    for i in 0..n {
+        ord[i] = i;
+    }
+    var seed: i64 = 1234567;
+    if n > 3 {
+        var m: i32 = n - 2;
+        var i: i32 = 1;
+        while i <= m {
+            seed = (seed * 1103515245 + 12345) % 2147483647;
+            var rem: i32 = n - 1 - i;
+            var j: i32 = i + i32(seed % i64(rem));
+            var tmp: i32 = ord[i];
+            ord[i] = ord[j];
+            ord[j] = tmp;
+            i += 1;
+        }
+    }
+    for k in 0..n {
+        pos[ord[k]] = k;
+    }
+
+    // 2. Pesos acumulados del camino optimo plantado ord[0] -> ... -> ord[n-1]
+    pref[0] = 0;
+    for k in 0..nm1 {
+        var step_w: i32 = 1 + ((k * 37) % 13);
+        pref[k + 1] = pref[k] + step_w;
+    }
+
+    // 3. Grafo dirigido completo con trampas de relajacion:
+    //    - Camino real (pv == pu + 1): pref[pv] - pref[pu]
+    //    - Atajo falso (pv > pu + 1): (pref[pv] - pref[pu]) + (n - pu)
+    //    - Arista atras (pv < pu): ruido positivo
+    for u in 0..n {
+        var pu: i32 = pos[u];
+        var pref_u: i32 = pref[pu];
+        for v in 0..n {
+            if u == v {
+                W[u, v] = 0;
+            } else {
+                var pv: i32 = pos[v];
+                if pv == pu + 1 {
+                    W[u, v] = pref[pv] - pref_u;
+                } else if pv > pu + 1 {
+                    W[u, v] = (pref[pv] - pref_u) + (n - pu);
+                } else {
+                    W[u, v] = 1 + ((pu * 31 + pv * 17) % 100);
+                }
+            }
+        }
+    }
+
+    // 4. Dijkstra denso (argmin + relax_min en AVX2)
+    arr<f64> dist(n);
+    arr<i32> par(n);
+    arr<u8> vis(n);
+
+    fill(dist, n, 1.0e100);
+    fill(par, n, -1);
+    fill(vis, n, 0);
+    dist[0] = 0.0;
+
+    for step in 0..n {
+        var u: i32 = -1;
+        var bd: f64 = 1.0e100;
+
+        argmin (j in 0..n where vis[j] == 0) -> (u, bd) {
+            dist[j]
+        }
+
+        if u == -1 || bd >= 1.0e99 {
+            break;
+        }
+        vis[u] = 1;
+
+        relax_min (v in 0..n where vis[v] == 0)
+            dist[v] min= bd + f64(W[u, v]),
+            par[v] = u;
+    }
+
+    return dist[nm1];
+}
+
+schedule SerialDijkstra for DijkstraDemo {
+}

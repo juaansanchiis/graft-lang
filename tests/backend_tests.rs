@@ -2,7 +2,11 @@ use graftc::ast::TopItem;
 use graftc::codegen_cpp::compile_program_cpp;
 use graftc::ir::analyze_algo;
 use graftc::parser::parse_source;
+use graftc::runner::{
+    generate_wrapper_main_cpp, select_algo, validate_cli_args, validate_runnable_signature,
+};
 use graftc::schedule_check::check_and_resolve_schedule;
+use std::path::Path;
 
 #[test]
 fn backend_compiles_bfs_hybrid_openmp_avx2_and_bitmatrix() {
@@ -188,4 +192,44 @@ fn safety_checker_rejects_fuse_with_src_range_tiling() {
         "mensaje inesperado: {}",
         err.message
     );
+}
+
+#[test]
+fn runner_rejects_graph_params_and_suggests_emit_cpp() {
+    let src = include_str!("../examples/bfs_hello.grf");
+    let prog = parse_source(src).unwrap();
+    let algo = select_algo(&prog, None).unwrap();
+    let err = validate_runnable_signature(algo).unwrap_err();
+    assert!(err.contains("emit-cpp"), "mensaje inesperado: {}", err);
+}
+
+#[test]
+fn runner_generates_wrapper_with_namespace_and_time() {
+    let src = r#"
+        algo AddFlags(a: i32, b: bool) -> i32 {
+            if b { return a + 1; }
+            return a;
+        }
+    "#;
+    let prog = parse_source(src).unwrap();
+    let algo = select_algo(&prog, None).unwrap();
+    validate_runnable_signature(algo).unwrap();
+    validate_cli_args(
+        Path::new("add.grf"),
+        algo,
+        &["41".to_string(), "true".to_string()],
+    )
+    .unwrap();
+    assert!(validate_cli_args(Path::new("add.grf"), algo, &["41".to_string()]).is_err());
+
+    let main_cpp = generate_wrapper_main_cpp(
+        algo,
+        "kernel.hpp",
+        Some("myns"),
+        true,
+        "graftc run add.grf -- <a:i32> <b:bool>",
+    );
+    assert!(main_cpp.contains("myns::AddFlags_into(_arg_0, _arg_1, _arena)"));
+    assert!(main_cpp.contains("std::chrono::steady_clock::now()"));
+    assert!(main_cpp.contains("parse_bool"));
 }

@@ -1,0 +1,17 @@
+// fibonacci.grf — Ejemplo mínimo de Programación Dinámica
+algo Fibonacci(n: i32) -> i32 {
+    arr<i32> dp(n + 1);      // array de tamaño n+1
+    dp[0] = 0;
+    dp[1] = 1;
+    var i: i32 = 2;
+    while i <= n {
+        dp[i] = dp[i - 1] + dp[i - 2];
+        i = i + 1;
+    }
+    return dp[n];
+}
+
+// Schedule trivial (ejecución secuencial)
+schedule SeqFib for Fibonacci {
+    // No se necesitan directivas de optimización para este caso base
+}
